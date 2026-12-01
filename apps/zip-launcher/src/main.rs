@@ -22,21 +22,25 @@ const ROOT_MARKER: &str = ".zip-root";
 const SETTINGS_FILE: &str = "zip-launcher.toml";
 /// The PC upscaler FSR needs, in the project's `fidelityfx` folder.
 const FIDELITYFX_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
+/// The PC frame generation Frame Generation needs, in the same folder.
+const FRAMEGEN_DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 /// The output sizes the title has a display mode for
 /// (`zip_loader::resolution::MODES`).
 const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160"];
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 8] = [
+const MANAGED_VARS: [&str; 10] = [
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
     "ZIP_UPSCALER",
     "ZIP_FFX_SCALE",
+    "ZIP_FIDELITYFX_FRAMEGEN",
     "ZIP_FIDELITYFX_DIR",
     "ZIP_LOG_FILE",
     "ZIP_LOG",
+    "ZIP_PANEL",
 ];
 /// FSR 1080p: the output size, and the render scale FidelityFX is given
 /// (its Series S constant; on Series X it multiplies by 1.0).
@@ -153,6 +157,41 @@ impl Fsr {
     }
 }
 
+/// AMD frame generation on the upscaled frames (`ZIP_FIDELITYFX_FRAMEGEN`);
+/// it needs the PC upscaler serving the title's, so an FSR option.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum FrameGen {
+    #[default]
+    Off,
+    /// Mode 1: FSR 3 frame generation (analytical).
+    Fsr3,
+    /// Mode 4: FSR 4.0.2 (ML) with the title's camera; where the driver
+    /// does not offer it for the card, `zip` falls back to FSR 3.
+    Fsr4,
+}
+
+impl FrameGen {
+    const ALL: [Self; 3] = [Self::Off, Self::Fsr3, Self::Fsr4];
+
+    /// `ZIP_FIDELITYFX_FRAMEGEN`'s value; `None` when off.
+    fn value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Fsr3 => Some("1"),
+            Self::Fsr4 => Some("4"),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Desactivado",
+            Self::Fsr3 => "FSR 3",
+            Self::Fsr4 => "FSR 4 (ML, experimental; si la tarjeta no lo admite, FSR 3)",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum LogLevel {
@@ -195,10 +234,15 @@ struct Settings {
     /// `ZIP_OUTPUT`, one of [`MODES`]; empty: the title's own setting.
     output: String,
     fsr: Fsr,
+    /// Frame generation, with an FSR option only.
+    frame_gen: FrameGen,
     /// `ZIP_LOG_FILE=<root>\logs\run.log` (crash reports then go to
     /// `logs\run-crashes.log`).
     run_log: bool,
     log_level: LogLevel,
+    /// `ZIP_PANEL=1`: the F3 stats panel shown from the start (F3 still
+    /// hides and shows it while the game runs).
+    stats_panel: bool,
     /// Arguments for the title (after `--`), separated by spaces.
     title_args: String,
     /// The `zip.exe` chosen of those found; empty: the first.
@@ -214,8 +258,10 @@ impl Default for Settings {
             execute: true,
             output: String::new(),
             fsr: Fsr::default(),
+            frame_gen: FrameGen::default(),
             run_log: true,
             log_level: LogLevel::default(),
+            stats_panel: true,
             title_args: String::new(),
             zip_exe: String::new(),
         }
@@ -370,6 +416,16 @@ impl Launcher {
                 ));
             }
         }
+        // (Without FSR it is not applied: its selector is greyed out.)
+        if s.frame_gen != FrameGen::Off
+            && s.fsr != Fsr::Off
+            && !self.project_fidelityfx().join(FRAMEGEN_DLL).is_file()
+        {
+            problems.push(format!(
+                "Frame Generation necesita {FRAMEGEN_DLL}: ejecuta `cargo xtask fidelityfx` \
+                 (la deja en la carpeta fidelityfx del proyecto)."
+            ));
+        }
         problems
     }
 
@@ -441,6 +497,11 @@ impl Launcher {
             Fsr::Off if !s.output.is_empty() => env.push(("ZIP_OUTPUT", s.output.clone())),
             Fsr::Off => {}
         }
+        if s.fsr != Fsr::Off
+            && let Some(mode) = s.frame_gen.value()
+        {
+            env.push(("ZIP_FIDELITYFX_FRAMEGEN", mode.to_owned()));
+        }
         if s.run_log {
             env.push((
                 "ZIP_LOG_FILE",
@@ -448,6 +509,9 @@ impl Launcher {
             ));
         }
         env.push(("ZIP_LOG", s.log_level.value().to_owned()));
+        if s.stats_panel {
+            env.push(("ZIP_PANEL", "1".to_owned()));
+        }
         env
     }
 
@@ -658,6 +722,28 @@ impl Launcher {
                     });
                 ui.end_row();
 
+                ui.label("Frame Generation");
+                ui.add_enabled_ui(s.fsr != Fsr::Off, |ui| {
+                    let shown = if s.fsr == Fsr::Off {
+                        "Necesita FSR (1080p o 4K)"
+                    } else {
+                        s.frame_gen.label()
+                    };
+                    egui::ComboBox::from_id_salt("frame_gen")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for g in FrameGen::ALL {
+                                ui.selectable_value(&mut s.frame_gen, g, g.label());
+                            }
+                        });
+                })
+                .response
+                .on_hover_text(
+                    "Inserta un fotograma generado entre cada dos escalados por FSR \
+                     (AMD FidelityFX Frame Generation).",
+                );
+                ui.end_row();
+
                 ui.label("Funciones sin implementar");
                 egui::ComboBox::from_id_salt("unimplemented")
                     .selected_text(s.unimplemented.label())
@@ -690,6 +776,11 @@ impl Launcher {
                 ui.vertical(|ui| {
                     ui.checkbox(&mut s.execute, "Arrancar el juego (--execute); sin esto solo lo prepara");
                     ui.checkbox(&mut s.run_log, "Guardar el log de la ejecución en logs\\run.log");
+                    ui.checkbox(&mut s.stats_panel, "Mostrar el panel de estadísticas al arrancar (F3 lo oculta)")
+                        .on_hover_text(
+                            "FPS, gráfica de tiempo por fotograma, GPU/VRAM/RAM y CPU por núcleo \
+                             en la esquina superior izquierda (ZIP_PANEL=1).",
+                        );
                 });
                 ui.end_row();
             });
@@ -872,8 +963,20 @@ mod tests {
         assert!(text.contains("console = \"series-s\""), "{text}");
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
         let partial: Settings = toml::from_str("game_exe = 'x.exe'").unwrap();
-        assert!(partial.execute && partial.run_log);
+        assert!(partial.execute && partial.run_log && partial.stats_panel);
         assert_eq!(partial.console, Console::SeriesX);
+    }
+
+    #[test]
+    fn the_stats_panel_is_on_unless_turned_off() {
+        let mut l = launcher(Settings::default());
+        let panel = |l: &Launcher| l.run_env().contains(&("ZIP_PANEL", "1".to_owned()));
+        assert!(panel(&l));
+        l.settings.stats_panel = false;
+        // (Not set; and as a managed variable, one left in the environment is removed.)
+        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_PANEL"));
+        assert!(MANAGED_VARS.contains(&"ZIP_PANEL"));
+        assert!(!panel(&l));
     }
 
     #[test]
@@ -914,6 +1017,7 @@ mod tests {
             [
                 ("ZIP_OUTPUT", "2560x1440".to_owned()),
                 ("ZIP_LOG", "info".to_owned()),
+                ("ZIP_PANEL", "1".to_owned()),
             ]
         );
         l.settings.fsr = Fsr::Quality;
@@ -993,6 +1097,7 @@ mod tests {
                 ("ZIP_OUTPUT", "1920x1080".to_owned()),
                 ("ZIP_FFX_SCALE", "0.6666667".to_owned()),
                 ("ZIP_LOG", "info".to_owned()),
+                ("ZIP_PANEL", "1".to_owned()),
             ]
         );
         // 2/3 of 1080p is 720p, as the title computes it.
@@ -1030,6 +1135,51 @@ mod tests {
         );
         // (No log file: it would replace the run's.)
         assert_eq!(l.preload_env(), [("ZIP_LOG", "debug".to_owned())]);
+    }
+
+    #[test]
+    fn frame_generation_rides_on_fsr() {
+        // (A folder of its own: tests run on several threads at once.)
+        let root = std::env::temp_dir()
+            .join(format!("zip-launcher-framegen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("fidelityfx");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FIDELITYFX_DLL), b"").unwrap();
+        let mut l = launcher(Settings {
+            fsr: Fsr::Fsr1080p,
+            console: Console::SeriesS,
+            frame_gen: FrameGen::Fsr4,
+            ..Settings::default()
+        });
+        l.root = root.clone();
+        let framegen = |l: &Launcher| {
+            l.run_env()
+                .into_iter()
+                .find(|(name, _)| *name == "ZIP_FIDELITYFX_FRAMEGEN")
+                .map(|(_, v)| v)
+        };
+        assert_eq!(framegen(&l).as_deref(), Some("4"));
+        // Without its DLL it does not start; with it, it does.
+        assert!(l.problems().iter().any(|p| p.contains(FRAMEGEN_DLL)));
+        std::fs::write(dir.join(FRAMEGEN_DLL), b"").unwrap();
+        assert!(!l.problems().iter().any(|p| p.contains(FRAMEGEN_DLL)));
+        l.settings.frame_gen = FrameGen::Fsr3;
+        assert_eq!(framegen(&l).as_deref(), Some("1"));
+        // Without FSR it is not applied, and does not stop the run.
+        l.settings.fsr = Fsr::Off;
+        assert_eq!(framegen(&l), None);
+        std::fs::remove_file(dir.join(FRAMEGEN_DLL)).unwrap();
+        assert!(!l.problems().iter().any(|p| p.contains("Frame Generation")));
+        std::fs::remove_dir_all(root).unwrap();
+        // Kept by name.
+        let s = Settings {
+            frame_gen: FrameGen::Fsr4,
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(text.contains("frame_gen = \"fsr4\""), "{text}");
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
     }
 
     #[test]
