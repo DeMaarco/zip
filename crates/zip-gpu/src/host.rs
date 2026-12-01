@@ -9897,6 +9897,27 @@ fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("ZIP_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+/// Whether the refreshes of a flush go to the threads longest first
+/// (`ZIP_LONGEST_FIRST=0`: in the lists' order, as before).
+///
+/// The threads take the next refresh when free, and the flush ends with the
+/// last: a long copy taken last ran alone while the others waited
+/// (ReVIctory: 2-3 ms a frame of the submitting thread waiting at the ends
+/// of the flushes). The refreshes of a flush are of different copies
+/// ([`Batch::add`] keeps one per copy) and run side by side in any order
+/// already: only which thread takes which, and when, changes.
+fn longest_first_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIP_LONGEST_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// `refreshes` (copy, from, to) longest first, with [`longest_first_on`].
+fn longest_first(refreshes: &mut [(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
+    if longest_first_on() && refreshes.len() > 2 {
+        refreshes.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
+    }
+}
+
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         crate::phase2_prof::inc(crate::phase2_prof::c::BADD_CALLS);
@@ -10139,6 +10160,7 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        longest_first(&mut spans);
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
@@ -10319,8 +10341,10 @@ impl Batch {
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
                 // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
+                let mut refreshes = std::mem::take(&mut self.refreshes);
+                longest_first(&mut refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
+
                     let (shadow, from, to) = &refreshes[i];
                     if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]

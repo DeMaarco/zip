@@ -530,9 +530,13 @@ fn does_of(
     written: &[(usize, usize)],
     runs: &[&HostList],
 ) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>) {
-    let mut does = Vec::new();
-    let mut steps = Vec::new();
-    let mut targets = Vec::new();
+    // (Room for all at once: a world submission has some 60,000 steps, and
+    // growing to them was a third of this in ReVIctory's profile.)
+    let most: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+    let mut does = Vec::with_capacity(most);
+    let mut steps = Vec::with_capacity(most);
+    let mut targets = Vec::with_capacity(most);
+
     for list in runs {
         let list_addr = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
