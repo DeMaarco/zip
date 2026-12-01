@@ -21,6 +21,10 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+/// How a process ends that stopped at a pipeline the host refused (see
+/// `known::make`).
+const REFUSED_EXIT: i32 = 3;
+
 fn folder() -> Result<PathBuf> {
     let cfg = zip_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -166,7 +170,27 @@ fn run_batches(
                                 let Some((&n, after)) = remaining.split_first() else {
                                     break;
                                 };
-                                bad(n, why);
+                                // A pipeline that ended its worker – the driver's compiler
+                                // crashed, or the host refused it in a busy process – is made
+                                // again alone, in a process of its own, before it is listed
+                                // (`ZIP_WARM_RETRIES`, 2; 0: listed at once). On an RX 9070 XT
+                                // (32.0.32029) 55 of 58 crashed ones and all ten refused ones
+                                // tried were made alone.
+                                let mut why = why;
+                                let mut made_alone = false;
+                                for _ in 0..retries() {
+                                    match start(&[n]).and_then(|process| child(process, &each)) {
+                                        Ok(None) => {
+                                            made_alone = true;
+                                            break;
+                                        }
+                                        Ok(Some((_, again))) => why = again,
+                                        Err(_) => break,
+                                    }
+                                }
+                                if !made_alone {
+                                    bad(n, why);
+                                }
                                 rest = after;
                             }
                             Ok(None) => break,
@@ -181,6 +205,12 @@ fn run_batches(
         }
     });
     failure.into_inner().map_or(Ok(()), Err)
+}
+
+/// Times a pipeline that ended its worker is made again alone before it is
+/// listed as bad (`ZIP_WARM_RETRIES`).
+fn retries() -> usize {
+    std::env::var("ZIP_WARM_RETRIES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -245,7 +275,10 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
-        status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
+        status.map_or_else(|e| e.to_string(), |s| match s.code() {
+            Some(REFUSED_EXIT) => "refused by the host in a busy process".to_owned(),
+            _ => format!("{s}"),
+        })
     };
     Ok(Some((made, why)))
 }
@@ -256,7 +289,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = zip_core::Config::load()?;
     zip_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let refused = known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -268,8 +301,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     });
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
-    std::process::exit(0)
+    // A pipeline the host refused with others still to come: made again alone by
+    // the caller, the rest in a process of their own.
+    std::process::exit(if refused.is_some() { REFUSED_EXIT } else { 0 })
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -334,6 +370,8 @@ mod tests {
             1,
             |rest| match rest {
                 [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                // Made again alone (twice), and it crashes each time.
+                [8] => fake_child("exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
@@ -347,6 +385,52 @@ mod tests {
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
     }
+
+    #[test]
+    fn a_pipeline_that_crashed_once_and_makes_alone_is_not_listed() {
+        let done = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9],
+            1,
+            |rest| match rest {
+                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [8] => fake_child("echo made 8 4.0 0", Stdio::piped()),
+                [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, ms, there| lock(&done).push((n, ms, there)),
+            |n, why| panic!("listed {n}: {why}"),
+        )
+        .unwrap();
+        assert_eq!(*lock(&done), [(7, 3.5, true), (8, 4.0, false), (9, 2.0, false)]);
+    }
+
+    /// A process that stopped at a pipeline the host refused: that one is
+    /// made again alone, the rest in a new process; named as refused if it
+    /// never is.
+    #[test]
+    fn a_refused_pipeline_is_made_again_alone_and_the_rest_go_on() {
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9, 10],
+            1,
+            |rest| match rest {
+                [7, 8, 9, 10] => fake_child(&format!("echo made 7 3.5 1&exit /b {REFUSED_EXIT}"), Stdio::piped()),
+                [8] => fake_child("echo made 8 4.0 1", Stdio::piped()),
+                [9, 10] => fake_child(&format!("exit /b {REFUSED_EXIT}"), Stdio::piped()),
+                [9] => fake_child(&format!("exit /b {REFUSED_EXIT}"), Stdio::piped()),
+                [10] => fake_child("echo made 10 2.0 1", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, ms, there| lock(&done).push((n, ms, there)),
+            |n, why| lock(&bad).push((n, why)),
+        )
+        .unwrap();
+        assert_eq!(*lock(&done), [(7, 3.5, true), (8, 4.0, true), (10, 2.0, true)]);
+        assert_eq!(*lock(&bad), [(9, "refused by the host in a busy process".to_owned())]);
+    }
+
 
     #[test]
     fn startup_failure_preserves_another_workers_completion() {

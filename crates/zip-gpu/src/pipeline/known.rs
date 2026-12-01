@@ -331,10 +331,18 @@ pub fn use_translations(dir: PathBuf) {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+///
+/// Returns the number of a pipeline the host refused while others were still
+/// to come, at which it stopped without telling `each` how it went: in many
+/// processes at once, AMD's driver (RX 9070 XT, 32.0.32029) refuses some
+/// pipelines it makes alone, now with "out of memory", now with its device
+/// removed, after which it refuses every one (44 of 10,000 in one warm, at
+/// 21 processes; all 10 tried alone were made). The caller makes it again
+/// alone and the rest in a process of its own.
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) -> Option<usize> {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return None };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -349,16 +357,21 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
-    for n in which {
+    for (at, n) in which.iter().enumerate() {
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
+        let parsed = parse(entry, &mut read);
+        let made = parsed.as_ref().and_then(|(shaders, g)| HostPipeline::new(shaders, g.as_deref())).is_some();
+        // (One that could not be read is no busier alone: it is told as before.)
+        if !made && parsed.is_some() && at + 1 < which.len() {
+            return Some(*n);
+        }
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+    None
 }
+
 
 #[allow(clippy::type_complexity)]
 fn parse(
