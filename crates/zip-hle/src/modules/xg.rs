@@ -42,6 +42,8 @@ const _: () = assert!(size_of::<ResourceDesc>() == 0x38);
 
 const SWIZZLED: u32 = 0x100;
 const ROW_MAJOR: u32 = 1;
+/// How a title marks a reserved (tiled) resource.
+const UNDEFINED_64KB: u32 = 2;
 const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
 const TEXTURE_1D: u32 = 2;
@@ -56,10 +58,10 @@ const TEXTURE_3D: u32 = 4;
 /// than every copy we could check. Revisit if streamed textures come out
 /// scrambled.
 fn suggested(desc: &ResourceDesc) -> Swizzle {
-    const LAYOUT_64KB_UNDEFINED: u32 = 2;
     if desc.dimension == TEXTURE_1D {
         Swizzle::LINEAR
-    } else if desc.layout == LAYOUT_64KB_UNDEFINED {
+    } else if desc.layout == UNDEFINED_64KB {
+
         Swizzle::SW_64KB_D
     } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
         Swizzle::SW_64KB_Z_X
@@ -147,8 +149,12 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
     let swizzle = match desc.layout {
         0 => suggested(desc),
         ROW_MAJOR => Swizzle::LINEAR,
-        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
-        _ => return None,
+        // How a title marks a reserved (tiled) resource: 64 KiB display by
+        // default, as `suggested` answers for it.
+        UNDEFINED_64KB => Swizzle::SW_64KB_D,
+        // 0x100 plus the mode; a render target's bank rotation (bits 12 to
+        // 15) is left out.
+        l => Swizzle(zip_formats::texture::layout_mode(l)?),
     };
     let texture = Texture::new(&TextureDesc {
         dimension,

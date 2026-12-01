@@ -177,9 +177,11 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         2 => Swizzle::SW_64KB_D,
         // D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE
         3 => Swizzle::SW_64KB_S,
-        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
-        _ => return None,
+        // 0x100 plus the mode; a render target's bank rotation (bits 12 to
+        // 15) is left out.
+        l => Swizzle(texture::layout_mode(l)?),
     };
+
     texture::Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,

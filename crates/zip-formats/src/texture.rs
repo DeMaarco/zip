@@ -37,6 +37,15 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Swizzle(pub u32);
 
+/// The swizzle mode in a console texture layout value: 0x100 plus the mode,
+/// with a bank rotation in bits 12 to 15 (render targets only: it moves
+/// where slices start when bound for rendering, not how they are read, so
+/// it is left out). `None` for the other values (0 to 3: the library's
+/// pick, row major, 64 KiB undefined or standard swizzle).
+pub fn layout_mode(layout: u32) -> Option<u32> {
+    (layout & !0xf11f == 0 && layout & 0x100 != 0).then_some(layout & 0x1f)
+}
+
 impl Swizzle {
     pub const LINEAR: Swizzle = Swizzle(0);
     pub const SW_256B_S: Swizzle = Swizzle(1);
@@ -1166,7 +1175,21 @@ impl Texture {
 mod tests {
     use super::*;
 
+    /// Layout values: 0x100 plus the mode, a bank rotation in bits 12 to 15
+    /// left out; anything else is not a mode.
+    #[test]
+    fn modes_in_layout_values() {
+        assert_eq!(layout_mode(0x100), Some(0));
+        assert_eq!(layout_mode(0x11b), Some(0x1b));
+        assert_eq!(layout_mode(0x311b), Some(0x1b));
+        assert_eq!(layout_mode(0xf118), Some(0x18));
+        for not in [0, 1, 2, 3, 0x1b, 0x200, 0x1_011b, 0x31b] {
+            assert_eq!(layout_mode(not), None, "{not:#x}");
+        }
+    }
+
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
+
         Desc {
             dimension: Dimension::Tex2d,
             width: w,
