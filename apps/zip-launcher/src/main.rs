@@ -294,7 +294,8 @@ struct Settings {
     /// Frame generation, with an FSR option only.
     frame_gen: FrameGen,
     /// `ZIP_LOG_FILE=<root>\logs\run.log` (crash reports then go to
-    /// `logs\run-crashes.log`).
+    /// `logs\run-crashes.log`); the log of the run before is kept
+    /// ([`keep_last_log`]).
     run_log: bool,
     log_level: LogLevel,
     /// `ZIP_PANEL=1`: the F3 stats panel shown from the start (F3 still
@@ -410,6 +411,20 @@ fn find_zip_builds(root: &Path) -> Vec<PathBuf> {
 }
 
 /// `path` without the `\\?\` that canonicalizing adds on Windows.
+/// The log of the run before, kept as `run.prev.log` when the next run
+/// starts: `zip` empties `run.log` as it opens it, and the log of a run
+/// that crashed is what is asked for after it, usually once the title has
+/// been started again (the crash reports are added to their file, not
+/// emptied, so they outlived the log that explains them). One is kept, and
+/// an empty log takes no one's place.
+fn keep_last_log(logs: &Path) -> std::io::Result<()> {
+    let log = logs.join("run.log");
+    match std::fs::metadata(&log) {
+        Ok(m) if m.len() > 0 => std::fs::rename(&log, logs.join("run.prev.log")),
+        _ => Ok(()),
+    }
+}
+
 fn display(path: &Path) -> String {
     let text = path.display().to_string();
     text.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(text)
@@ -658,11 +673,13 @@ impl Launcher {
         let Some(zip) = self.zip_exe().cloned() else {
             return;
         };
-        if self.settings.run_log
-            && let Err(e) = std::fs::create_dir_all(self.logs_dir())
-        {
-            self.status = format!("No se pudo crear la carpeta logs: {e}");
-            return;
+        let mut kept = Ok(());
+        if self.settings.run_log {
+            if let Err(e) = std::fs::create_dir_all(self.logs_dir()) {
+                self.status = format!("No se pudo crear la carpeta logs: {e}");
+                return;
+            }
+            kept = keep_last_log(&self.logs_dir());
         }
         let line = command_line(&zip, &self.run_args());
         let env = self.run_env();
@@ -670,6 +687,11 @@ impl Launcher {
             Ok(()) => format!("Iniciado: {line}"),
             Err(e) => format!("No se pudo iniciar zip: {e}"),
         };
+        // (The run starts all the same: only the log before is lost, as it
+        // always was.)
+        if let Err(e) = kept {
+            self.status += &format!(" (no se pudo conservar el log anterior: {e})");
+        }
     }
 
     /// The game's folder, where `zip shaders` looks for its shaders.
@@ -954,7 +976,11 @@ impl Launcher {
                 ui.label("");
                 ui.vertical(|ui| {
                     ui.checkbox(&mut s.execute, "Arrancar el juego (--execute); sin esto solo lo prepara");
-                    ui.checkbox(&mut s.run_log, "Guardar el log de la ejecución en logs\\run.log");
+                    ui.checkbox(&mut s.run_log, "Guardar el log de la ejecución en logs\\run.log")
+                        .on_hover_text(
+                            "El log de la ejecución anterior se conserva en logs\\run.prev.log: si el \
+                             juego se cierra solo y lo vuelves a abrir, el log de esa partida sigue ahí.",
+                        );
                     ui.checkbox(&mut s.stats_panel, "Mostrar el panel de estadísticas al arrancar (F3 lo oculta)")
                         .on_hover_text(
                             "FPS, gráfica de tiempo por fotograma, GPU/VRAM/RAM y CPU por núcleo \
@@ -1241,6 +1267,30 @@ mod tests {
             l.run_env()
                 .contains(&("ZIP_LOG_FILE", r"C:\project\logs\run.log".to_owned()))
         );
+    }
+
+    #[test]
+    fn the_log_of_the_run_before_is_kept_when_a_run_starts() {
+        let logs = std::env::temp_dir().join(format!("zip-launcher-logs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&logs);
+        std::fs::create_dir_all(&logs).unwrap();
+        let (log, kept) = (logs.join("run.log"), logs.join("run.prev.log"));
+        // No log yet: nothing to keep.
+        keep_last_log(&logs).unwrap();
+        assert!(!kept.exists());
+        std::fs::write(&log, "the run that crashed\n").unwrap();
+        keep_last_log(&logs).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the run that crashed\n");
+        assert!(!log.exists(), "zip makes it anew");
+        // The next one takes its place.
+        std::fs::write(&log, "the run after\n").unwrap();
+        keep_last_log(&logs).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the run after\n");
+        // An empty log (a run that never wrote) takes no one's place.
+        std::fs::write(&log, "").unwrap();
+        keep_last_log(&logs).unwrap();
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the run after\n");
+        std::fs::remove_dir_all(logs).unwrap();
     }
 
     #[test]

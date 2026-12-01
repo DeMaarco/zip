@@ -24,11 +24,117 @@ pub fn run(path: &Path) -> Result<()> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     print!("{}", summary(&text));
-    let crashes = path.with_file_name("run-crashes.log");
-    if std::fs::metadata(&crashes).is_ok_and(|m| m.len() > 0) {
-        println!("crash reports: {} (not empty)", crashes.display());
+    // Beside the log, as `zip` names it (`run.log`: `run-crashes.log`); with
+    // `.txt` after it too, as a log sent on often comes.
+    let stem = path.file_name().map_or_else(|| "run".into(), |n| n.to_string_lossy().into_owned());
+    let stem = stem.split('.').next().unwrap_or("run");
+    for name in [format!("{stem}-crashes.log"), format!("{stem}-crashes.log.txt")] {
+        let file = path.with_file_name(name);
+        if let Ok(reports) = std::fs::read_to_string(&file)
+            && !reports.trim().is_empty()
+        {
+            print!("{}", crashes(&reports, session(&text)));
+            println!("  ({})", file.display());
+            break;
+        }
     }
     Ok(())
+}
+
+/// Seconds since 1970 of a line's timestamp (UTC, as `zip` writes it).
+fn unix(line: &str) -> Option<f64> {
+    let mut date = line.get(..10)?.split('-');
+    let mut part = || date.next()?.parse::<i64>().ok();
+    let (y, m, d) = (part()?, part()?, part()?);
+    // Days since 1970-01-01, by the count of the years from March.
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, of_era) = (y.div_euclid(400), y.rem_euclid(400));
+    let of_year = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    Some(days as f64 * 86_400.0 + seconds(line)?)
+}
+
+/// When a log's session began and ended (seconds since 1970).
+fn session(text: &str) -> Option<(f64, f64)> {
+    let mut times = text.lines().filter_map(unix);
+    let first = times.next()?;
+    Some((first, times.next_back().unwrap_or(first)))
+}
+
+/// A span of time in the unit it reads best in.
+fn span(seconds: f64) -> String {
+    match seconds {
+        s if s < 120.0 => format!("{s:.0} s"),
+        s if s < 7200.0 => format!("{:.0} min", s / 60.0),
+        s if s < 172_800.0 => format!("{:.0} h", s / 3600.0),
+        s => format!("{:.0} days", s / 86_400.0),
+    }
+}
+
+/// What the crash reports beside a log say of its session.
+///
+/// `zip` adds reports to their file and never empties it, while it empties
+/// the log at every start: a title that crashed and was started again leaves
+/// its reports beside the log of the run after, which ended well. Each
+/// report is placed by its time (`unix time N, process P`, then the report)
+/// against the log's first and last lines.
+fn crashes(reports: &str, session: Option<(f64, f64)>) -> String {
+    // A report comes after its log's last line: a title that hangs before
+    // it falls is still that session's.
+    const EARLY: f64 = 5.0;
+    const LATE: f64 = 300.0;
+    let mut out = String::new();
+    let mut lines = reports.lines();
+    let mut all: Vec<(f64, &str)> = Vec::new();
+    while let Some(line) = lines.next() {
+        let time = line
+            .strip_prefix("unix time ")
+            .and_then(|rest| rest.split(',').next()?.trim().parse::<f64>().ok());
+        if let Some(time) = time {
+            all.push((time, lines.next().unwrap_or("").trim()));
+        }
+    }
+    let unhandled = |of: &[&(f64, &str)]| of.iter().filter(|r| r.1.contains("unhandled exception")).count();
+    let Some((began, ended)) = session else {
+        let every: Vec<&(f64, &str)> = all.iter().collect();
+        let _ = writeln!(
+            out,
+            "crash reports: {} ({} unhandled); the log has no times to tell whether they are this session's",
+            all.len(),
+            unhandled(&every)
+        );
+        return out;
+    };
+    let before: Vec<&(f64, &str)> = all.iter().filter(|r| r.0 < began - EARLY).collect();
+    let after = all.iter().filter(|r| r.0 > ended + LATE).count();
+    let mine: Vec<&(f64, &str)> = all.iter().filter(|r| r.0 >= began - EARLY && r.0 <= ended + LATE).collect();
+    let _ = write!(
+        out,
+        "crash reports: {} of this session ({} unhandled)",
+        mine.len(),
+        unhandled(&mine)
+    );
+    if let Some(last) = before.iter().map(|r| r.0).reduce(f64::max) {
+        let _ = write!(
+            out,
+            "; {} of runs before it ({} unhandled), the last {} before this log begins (that run's log is run.prev.log if the launcher started both)",
+            before.len(),
+            unhandled(&before),
+            span(began - last)
+        );
+    }
+    if after > 0 {
+        let _ = write!(out, "; {after} of runs after it");
+    }
+    out.push('\n');
+    let mut said: Vec<&str> = Vec::new();
+    for report in &mine {
+        if !report.1.is_empty() && !said.contains(&report.1) && said.len() < 3 {
+            said.push(report.1);
+            let _ = writeln!(out, "  {}", report.1);
+        }
+    }
+    out
 }
 
 /// The text after `key` up to the next space, comma, semicolon or bracket.
@@ -232,6 +338,43 @@ pub fn summary(text: &str) -> String {
         );
     }
 
+    // The texture pass while playing: its time on the thread that records
+    // the frame, and of the refreshes on every thread how much was waiting
+    // for the runtime to remap title memory (the line after a frame-rate
+    // line is of the same second; it is written from 1 ms a frame on).
+    let (mut pass, mut refreshes, mut remapping) = (Stats::default(), Stats::default(), Stats::default());
+    let mut playing = false;
+    for l in &lines {
+        if l.contains(" fps, ") && l.contains("draws/frame") {
+            playing = before(l, " draws/frame").unwrap_or(0.0) >= PLAY_DRAWS;
+            if playing && l.contains(" preparing: copies ") {
+                pass.push(num(l, ", textures ").unwrap_or(f64::NAN));
+            }
+        } else if playing && l.contains("texture refreshes per frame, all threads: ") {
+            refreshes.push(num(l, "all threads: ").unwrap_or(f64::NAN));
+            remapping.push(before(l, " ms waiting for title memory").unwrap_or(f64::NAN));
+        }
+    }
+    if !pass.values.is_empty() {
+        let _ = write!(
+            out,
+            "texture pass while playing: {:.1} ms/frame mean on the recording thread, {:.1} median, {:.1} at most",
+            pass.mean(),
+            pass.quantile(0.5),
+            pass.max(),
+        );
+        if refreshes.values.len() == remapping.values.len() && !refreshes.values.is_empty() {
+            let (all, waited) = (refreshes.mean(), remapping.mean());
+            let _ = write!(
+                out,
+                "; refreshes on all threads {all:.1} ms/frame in {} lines, {waited:.1} of it ({:.0} %) waiting for the runtime to remap title memory",
+                refreshes.values.len(),
+                if all > 0.0 { waited / all * 100.0 } else { 0.0 },
+            );
+        }
+        out.push('\n');
+    }
+
     // The card's memory.
     let (mut vram, mut budget, mut shared) = (Stats::default(), Stats::default(), Stats::default());
     for l in lines.iter().filter(|l| l.contains("gpu memory heartbeat")) {
@@ -394,6 +537,79 @@ mod tests {
         ] {
             assert!(s.contains(expected), "missing {expected:?} in:\n{s}");
         }
+    }
+
+    /// The texture pass is read while playing only, and with it how much of
+    /// the refreshes waited for the runtime's remapping.
+    #[test]
+    fn the_texture_pass_says_what_it_waited_for() {
+        let s = summary(
+            "\
+2026-12-01T20:12:36.000000Z  INFO zip_gpu::host: 30.0 fps, 33.3 ms/frame (1.8 preparing: copies 0.0 ms 0.0 MB, textures 90.0 ms 12.7 MB; 0.5 on the GPU; 0.0 copying back 0.0 MB), 11 draws/frame, dropped 0 without a host pipeline (0 being made) and 0 indirect; heap
+2026-12-01T20:12:36.100000Z  INFO zip_gpu::host: texture refreshes per frame, all threads: 900.0 ms, of them 0.0 ms waiting for a texture another thread is refreshing, 1.0 ms asking the write watch and the guards, 890.0 ms waiting for title memory to hold still (the runtime remapping it); the rest is reading, hashing and detiling
+2026-12-01T20:14:41.000000Z  INFO zip_gpu::host: 6.9 fps, 145.3 ms/frame (108.0 preparing: copies 29.9 ms 135.4 MB, textures 70.0 ms 27.4 MB; 34.1 on the GPU; 27.0 copying back 9.0 MB), 9000 draws/frame, dropped 270 without a host pipeline (0 being made) and 0 indirect; heap
+2026-12-01T20:14:41.100000Z  INFO zip_gpu::host: texture refreshes per frame, all threads: 250.0 ms, of them 0.0 ms waiting for a texture another thread is refreshing, 1.1 ms asking the write watch and the guards, 240.0 ms waiting for title memory to hold still (the runtime remapping it); the rest is reading, hashing and detiling
+2026-12-01T20:16:01.000000Z  INFO zip_gpu::host: 12.2 fps, 81.7 ms/frame (34.0 preparing: copies 14.8 ms 105.1 MB, textures 4.0 ms 36.1 MB; 44.5 on the GPU; 22.0 copying back 9.0 MB), 7700 draws/frame, dropped 270 without a host pipeline (0 being made) and 0 indirect; heap
+2026-12-01T20:16:01.100000Z  INFO zip_gpu::host: texture refreshes per frame, all threads: 6.0 ms, of them 0.0 ms waiting for a texture another thread is refreshing, 1.0 ms asking the write watch and the guards, 0.0 ms waiting for title memory to hold still (the runtime remapping it); the rest is reading, hashing and detiling
+",
+        );
+        let expected = "texture pass while playing: 37.0 ms/frame mean on the recording thread, 70.0 median, 70.0 at most; \
+                        refreshes on all threads 128.0 ms/frame in 2 lines, 120.0 of it (94 %) waiting for the runtime to remap title memory";
+        assert!(s.contains(expected), "missing {expected:?} in:\n{s}");
+        // (The log above this file's tests has frame-rate lines without the
+        // parts of the preparing: nothing is said of the pass.)
+        assert!(!summary(LOG).contains("texture pass"));
+    }
+
+    #[test]
+    fn a_line_s_time_is_counted_from_1970() {
+        assert_eq!(unix("2026-12-01T20:11:42.000000Z  INFO zip: x"), Some(1_796_155_902.0));
+        assert_eq!(unix("1970-01-01T00:00:01.500000Z  INFO zip: x"), Some(1.5));
+        assert_eq!(unix("2024-02-29T00:00:00.000000Z  INFO zip: x"), Some(1_709_164_800.0));
+        assert_eq!(unix("not a line of the log"), None);
+        let (began, ended) = session(LOG).unwrap();
+        assert!((ended - began - 684.150_501).abs() < 1e-3, "{began} {ended}");
+    }
+
+    /// Reports are added to their file and outlive the log of the run that
+    /// made them: the ones of a run before are not this session's.
+    #[test]
+    fn crash_reports_are_placed_by_their_time() {
+        let reports = "\
+unix time 1796155902, process 4440
+Zip: first-chance exception 0xc0000005 at zip-image-2d3fbea0ca5034e7.dll+0x1cef4 (write 0x0: nothing mapped there)
+  rax 0xaf19dd98c rbx 0xcbaeafe210
+  #0  zip-image-2d3fbea0ca5034e7.dll+0x1cef4
+
+unix time 1796155902, process 4440
+Zip: unhandled exception 0xc0000005 at zip-image-2d3fbea0ca5034e7.dll+0x1cef4 (write 0x0: nothing mapped there)
+  #0  zip-image-2d3fbea0ca5034e7.dll+0x1cef4
+
+";
+        // The log that began 37 s after them and ended well.
+        let after = "\
+2026-12-01T20:12:19.792492Z  INFO zip: AMD shader disk cache isolated
+2026-12-01T20:17:40.411541Z  INFO zip_hle::modules::lifecycle: title suspended; ending the title
+";
+        let s = crashes(reports, session(after));
+        assert_eq!(
+            s,
+            "crash reports: 0 of this session (0 unhandled); 2 of runs before it (1 unhandled), the last 38 s before \
+             this log begins (that run's log is run.prev.log if the launcher started both)\n"
+        );
+        // The log of the run that fell: its last line just before them.
+        let fell = "\
+2026-12-01T20:05:00.000000Z  INFO zip: AMD shader disk cache isolated
+2026-12-01T20:11:41.900000Z  INFO zip_gpu::host: 11.0 fps
+";
+        let s = crashes(reports, session(fell));
+        assert!(s.starts_with("crash reports: 2 of this session (1 unhandled)\n"), "{s}");
+        assert!(s.contains("  Zip: first-chance exception 0xc0000005 at zip-image-2d3fbea0ca5034e7.dll+0x1cef4"), "{s}");
+        assert!(s.contains("  Zip: unhandled exception 0xc0000005"), "{s}");
+        // A log copied away, with reports of later runs beside it.
+        let old = "2026-11-30T10:00:00.000000Z  INFO zip: AMD shader disk cache isolated\n";
+        assert_eq!(crashes(reports, session(old)), "crash reports: 0 of this session (0 unhandled); 2 of runs after it\n");
+        assert!(crashes(reports, None).starts_with("crash reports: 2 (1 unhandled); the log has no times"));
     }
 
     #[test]
