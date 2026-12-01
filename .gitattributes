@@ -1,4 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Windows scripts: cmd needs CRLF to read labels and blocks reliably.
+*.cmd text eol=crlf
+*.bat text eol=crlf
 # AMD's FSR upscaler: kept byte for byte (its git blob hash is checked).
 /fidelityfx/*.dll binary
