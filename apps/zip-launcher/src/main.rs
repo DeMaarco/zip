@@ -30,7 +30,7 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 10] = [
+const MANAGED_VARS: [&str; 13] = [
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
@@ -41,11 +41,49 @@ const MANAGED_VARS: [&str; 10] = [
     "ZIP_LOG_FILE",
     "ZIP_LOG",
     "ZIP_PANEL",
+    "ZIP_AMBIENT",
+    "ZIP_AMBIENT_AIR",
+    "ZIP_AMBIENT_REFLECT",
 ];
-/// FSR 1080p: the output size, and the render scale FidelityFX is given
-/// (its Series S constant; on Series X it multiplies by 1.0).
+/// The most the ambient bounds go to in the window (multiples of the light
+/// around; 0: the title's own).
+const AMBIENT_BOUND_MAX: f32 = 8.0;
+/// FSR 1080p: the output size, and the render scales FidelityFX is given:
+/// Quality is its Series S constant (on Series X it multiplies by 1.0),
+/// Balanced is AMD's 1/1.7.
 const FSR_1080P_OUTPUT: &str = "1920x1080";
 const FSR_1080P_SCALE: &str = "0.6666667";
+const FSR_1080P_BALANCED_SCALE: &str = "0.5882353";
+
+/// FSR 1080p's render scale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum FsrMode {
+    /// 2/3: 1280x720 to 1080p, the title's own on Series S.
+    Quality,
+    /// 1/1.7: about 1129x635 to 1080p (`ZIP_FFX_SCALE`; not tried yet).
+    #[default]
+    Balanced,
+}
+
+impl FsrMode {
+    const ALL: [Self; 2] = [Self::Quality, Self::Balanced];
+
+    /// `ZIP_FFX_SCALE`'s value.
+    fn scale(self) -> &'static str {
+        match self {
+            Self::Quality => FSR_1080P_SCALE,
+            Self::Balanced => FSR_1080P_BALANCED_SCALE,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Quality => "Calidad (1280x720 a 1920x1080)",
+            Self::Balanced => "Equilibrado (≈1129x635 a 1920x1080)",
+        }
+    }
+}
 
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -149,7 +187,7 @@ impl Fsr {
     fn label(self) -> &'static str {
         match self {
             Self::Off => "Desactivado",
-            Self::Fsr1080p => "1080p (1280x720 a 1920x1080)",
+            Self::Fsr1080p => "1080p (FidelityFX del juego a 1920x1080)",
             Self::Quality => "4K Calidad (2560x1440 a 4K)",
             Self::Balanced => "4K Equilibrado (2258x1270 a 4K)",
             Self::Performance => "4K Rendimiento (1920x1080 a 4K)",
@@ -234,6 +272,8 @@ struct Settings {
     /// `ZIP_OUTPUT`, one of [`MODES`]; empty: the title's own setting.
     output: String,
     fsr: Fsr,
+    /// FSR 1080p's render scale.
+    fsr_mode: FsrMode,
     /// Frame generation, with an FSR option only.
     frame_gen: FrameGen,
     /// `ZIP_LOG_FILE=<root>\logs\run.log` (crash reports then go to
@@ -243,6 +283,15 @@ struct Settings {
     /// `ZIP_PANEL=1`: the F3 stats panel shown from the start (F3 still
     /// hides and shows it while the game runs).
     stats_panel: bool,
+    /// `ZIP_AMBIENT=1`: the stand-in for the indirect light the title traces
+    /// rays for (without the ray-tracing builder they find nothing).
+    ambient: bool,
+    /// `ZIP_AMBIENT_AIR`: the most the air scatters, as a multiple of the
+    /// light around; 0: the title's. Only with `ambient`.
+    ambient_air: f32,
+    /// `ZIP_AMBIENT_REFLECT`: the most a missed reflection ray brings, as a
+    /// multiple of the light around; 0: the title's sky. Only with `ambient`.
+    ambient_reflect: f32,
     /// Arguments for the title (after `--`), separated by spaces.
     title_args: String,
     /// The `zip.exe` chosen of those found; empty: the first.
@@ -258,10 +307,14 @@ impl Default for Settings {
             execute: true,
             output: String::new(),
             fsr: Fsr::default(),
+            fsr_mode: FsrMode::default(),
             frame_gen: FrameGen::default(),
             run_log: true,
             log_level: LogLevel::default(),
             stats_panel: true,
+            ambient: false,
+            ambient_air: 0.0,
+            ambient_reflect: 0.0,
             title_args: String::new(),
             zip_exe: String::new(),
         }
@@ -341,6 +394,16 @@ fn quote(arg: &str) -> String {
     } else {
         arg.to_owned()
     }
+}
+
+/// An ambient bound for `zip`: two decimals at most, `None` for 0 (the
+/// title's own) or a value that is not a positive number.
+fn bound(value: f32) -> Option<String> {
+    if !(value.is_finite() && value >= 0.005) {
+        return None;
+    }
+    let text = format!("{value:.2}");
+    Some(text.trim_end_matches('0').trim_end_matches('.').to_owned())
 }
 
 /// `zip` with `args`, as one line for `cmd`.
@@ -444,7 +507,14 @@ impl Launcher {
                     .into(),
             );
         }
-        if s.fsr == Fsr::Fsr1080p && s.console == Console::SeriesX {
+        if s.fsr == Fsr::Fsr1080p && s.fsr_mode == FsrMode::Balanced {
+            warnings.push(
+                "FSR 1080p Equilibrado cambia la escala de FidelityFX del juego (ZIP_FFX_SCALE=0.588): \
+                 sin probar todavía. Con 0.5 el juego se cerró a los 49 s (división por cero); \
+                 si se cierra, vuelve a Calidad."
+                    .into(),
+            );
+        } else if s.fsr == Fsr::Fsr1080p && s.console == Console::SeriesX {
             warnings.push(
                 "FSR 1080p en Series X cambia la escala de FidelityFX del juego (ZIP_FFX_SCALE): \
                  sin probar todavía. En Series S esa escala ya es la del juego."
@@ -490,8 +560,9 @@ impl Launcher {
                 env.push(("ZIP_FSR_PC", "1".to_owned()));
                 env.push(("ZIP_UPSCALER", "7".to_owned()));
                 env.push(("ZIP_OUTPUT", FSR_1080P_OUTPUT.to_owned()));
-                if s.console == Console::SeriesX {
-                    env.push(("ZIP_FFX_SCALE", FSR_1080P_SCALE.to_owned()));
+                // (On Series S Quality's 2/3 is the title's own: left alone.)
+                if s.console == Console::SeriesX || s.fsr_mode != FsrMode::Quality {
+                    env.push(("ZIP_FFX_SCALE", s.fsr_mode.scale().to_owned()));
                 }
             }
             Fsr::Off if !s.output.is_empty() => env.push(("ZIP_OUTPUT", s.output.clone())),
@@ -511,6 +582,15 @@ impl Launcher {
         env.push(("ZIP_LOG", s.log_level.value().to_owned()));
         if s.stats_panel {
             env.push(("ZIP_PANEL", "1".to_owned()));
+        }
+        if s.ambient {
+            env.push(("ZIP_AMBIENT", "1".to_owned()));
+            if let Some(air) = bound(s.ambient_air) {
+                env.push(("ZIP_AMBIENT_AIR", air));
+            }
+            if let Some(reflect) = bound(s.ambient_reflect) {
+                env.push(("ZIP_AMBIENT_REFLECT", reflect));
+            }
         }
         env
     }
@@ -722,6 +802,20 @@ impl Launcher {
                     });
                 ui.end_row();
 
+                ui.label("Calidad de FSR 1080p");
+                ui.add_enabled_ui(s.fsr == Fsr::Fsr1080p, |ui| {
+                    egui::ComboBox::from_id_salt("fsr_mode")
+                        .selected_text(s.fsr_mode.label())
+                        .show_ui(ui, |ui| {
+                            for m in FsrMode::ALL {
+                                ui.selectable_value(&mut s.fsr_mode, m, m.label());
+                            }
+                        });
+                })
+                .response
+                .on_disabled_hover_text("Solo con FSR 1080p (los modos 4K llevan su calidad en el nombre).");
+                ui.end_row();
+
                 ui.label("Frame Generation");
                 ui.add_enabled_ui(s.fsr != Fsr::Off, |ui| {
                     let shown = if s.fsr == Fsr::Off {
@@ -743,6 +837,48 @@ impl Launcher {
                      (AMD FidelityFX Frame Generation).",
                 );
                 ui.end_row();
+
+                ui.label("Luz indirecta");
+                ui.checkbox(&mut s.ambient, "Estimarla (ZIP_AMBIENT=1)").on_hover_text(
+                    "Sin ray tracing los rayos del juego no encuentran nada: los interiores quedan \
+                     negros y el aire solo lleva la luz del cielo (un velo marrón al atardecer). \
+                     Esto la estima a partir de lo que se ve en pantalla.",
+                );
+                ui.end_row();
+
+                let bounds = [
+                    (
+                        "Límite de la neblina",
+                        &mut s.ambient_air,
+                        "Lo más que dispersa el aire, en múltiplos de la luz de alrededor \
+                         (ZIP_AMBIENT_AIR). 0: lo del juego.",
+                    ),
+                    (
+                        "Límite de reflejos del cielo",
+                        &mut s.ambient_reflect,
+                        "Lo más que trae un reflejo que no encontró nada, en múltiplos de la luz \
+                         de alrededor (ZIP_AMBIENT_REFLECT): sin rayos, el cielo se refleja a \
+                         plena fuerza en ojos y superficies mojadas incluso a la sombra. 0: lo del juego.",
+                    ),
+                ];
+                for (label, value, hint) in bounds {
+                    ui.label(label);
+                    ui.add_enabled_ui(s.ambient, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(value)
+                                    .range(0.0..=AMBIENT_BOUND_MAX)
+                                    .speed(0.05)
+                                    .fixed_decimals(2),
+                            );
+                            ui.weak(if *value < 0.005 { "lo del juego" } else { "× la luz de alrededor" });
+                        });
+                    })
+                    .response
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text("Necesita «Luz indirecta: estimarla».");
+                    ui.end_row();
+                }
 
                 ui.label("Funciones sin implementar");
                 egui::ComboBox::from_id_salt("unimplemented")
@@ -1085,6 +1221,7 @@ mod tests {
     fn fsr_1080p_serves_the_titles_fidelityfx_at_1080p() {
         let mut l = launcher(Settings {
             fsr: Fsr::Fsr1080p,
+            fsr_mode: FsrMode::Quality,
             output: "2560x1440".into(),
             run_log: false,
             ..Settings::default()
@@ -1110,6 +1247,57 @@ mod tests {
         assert!(l.warnings().is_empty());
         assert!(!l.problems().iter().any(|p| p.contains("Series X")));
         assert!(l.problems().iter().any(|p| p.contains(FIDELITYFX_DLL)));
+    }
+
+    #[test]
+    fn fsr_1080p_is_balanced_by_default_on_both_consoles() {
+        let mut l = launcher(Settings {
+            fsr: Fsr::Fsr1080p,
+            console: Console::SeriesS,
+            ..Settings::default()
+        });
+        assert_eq!(l.settings.fsr_mode, FsrMode::Balanced);
+        let scale = |l: &Launcher| {
+            l.run_env()
+                .into_iter()
+                .find(|(name, _)| *name == "ZIP_FFX_SCALE")
+                .map(|(_, v)| v)
+        };
+        assert_eq!(scale(&l).as_deref(), Some("0.5882353"));
+        assert!(l.warnings().iter().any(|w| w.contains("Equilibrado")));
+        l.settings.console = Console::SeriesX;
+        assert_eq!(scale(&l).as_deref(), Some("0.5882353"));
+        // AMD's Balanced ratio, and above the 0.5 that crashed.
+        let s: f32 = FSR_1080P_BALANCED_SCALE.parse().unwrap();
+        assert!((1.0 / s - 1.7).abs() < 1e-4 && s > 0.5);
+        // Kept by name; a file without it takes Balanced.
+        let text = toml::to_string_pretty(&l.settings).unwrap();
+        assert!(text.contains("fsr_mode = \"balanced\""), "{text}");
+        assert_eq!(toml::from_str::<Settings>("fsr = \"1080p\"").unwrap().fsr_mode, FsrMode::Balanced);
+    }
+
+    #[test]
+    fn the_ambient_stand_in_sends_its_bounds_only_when_on() {
+        let mut l = launcher(Settings {
+            ambient_air: 1.5,
+            ambient_reflect: 0.0,
+            ..Settings::default()
+        });
+        let has = |l: &Launcher, name: &str| l.run_env().iter().any(|(n, _)| *n == name);
+        assert!(!has(&l, "ZIP_AMBIENT") && !has(&l, "ZIP_AMBIENT_AIR"));
+        l.settings.ambient = true;
+        let env = l.run_env();
+        assert!(env.contains(&("ZIP_AMBIENT", "1".to_owned())));
+        assert!(env.contains(&("ZIP_AMBIENT_AIR", "1.5".to_owned())));
+        // 0: the title's own, not sent.
+        assert!(!has(&l, "ZIP_AMBIENT_REFLECT"));
+        for name in ["ZIP_AMBIENT", "ZIP_AMBIENT_AIR", "ZIP_AMBIENT_REFLECT"] {
+            assert!(MANAGED_VARS.contains(&name));
+        }
+        assert_eq!(bound(0.35000002).as_deref(), Some("0.35"));
+        assert_eq!(bound(2.0).as_deref(), Some("2"));
+        assert_eq!(bound(0.0), None);
+        assert_eq!(bound(f32::NAN), None);
     }
 
     #[test]
