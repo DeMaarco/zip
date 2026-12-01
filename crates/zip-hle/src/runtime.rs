@@ -28,6 +28,11 @@ static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 /// cache copy.
 pub fn set_image_path(base: usize, path: &Path) {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    // Crash reports name the image by this too, not by its cache copy.
+    #[cfg(windows)]
+    if let Some(name) = path.file_name() {
+        zip_loader::name_image(base, &name.to_string_lossy());
+    }
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
     paths.push((base, path));
@@ -35,6 +40,8 @@ pub fn set_image_path(base: usize, path: &Path) {
 
 /// Forgets a title image that was unmapped again.
 pub fn forget_image(base: usize) {
+    #[cfg(windows)]
+    zip_loader::forget_image_name(base);
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
 }

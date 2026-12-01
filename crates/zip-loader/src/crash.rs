@@ -649,6 +649,15 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    line(commit_line(context));
+    // With unimplemented imports set to return 0, a title that faults on a
+    // null may have been handed it by one of them.
+    let unimplemented = crate::thunks::unimplemented_call_count();
+    if unimplemented > 0 {
+        line(format!(
+            "  calls to unimplemented imports so far: {unimplemented} (each returned 0 or trapped; the log names them)"
+        ));
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
@@ -1062,9 +1071,53 @@ fn stack_reads_end(
     None
 }
 
-/// `module+rva`, or the bare address.
+/// `module+rva`, or the bare address. A title image is mapped from its
+/// cache copy (`zip-image-<hash>.dll`), so the file the title shipped
+/// follows in parentheses once [`name_image`] has recorded it.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+}
+
+/// Title images' original file names, by base.
+static IMAGE_NAMES: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records the file name the title image at `base` was shipped as, for
+/// crash reports: the module list only has the cache copy's name, which
+/// says nothing of which DLL of the title faulted.
+pub fn name_image(base: usize, name: &str) {
+    let mut names = IMAGE_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    names.retain(|(b, _)| *b != base);
+    names.push((base, name.to_owned()));
+}
+
+/// Forgets the name of a title image that was unmapped again.
+pub fn forget_image_name(base: usize) {
+    let mut names = IMAGE_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    names.retain(|(b, _)| *b != base);
+}
+
+/// The recorded name of the image at `base`. Never waits: the faulting
+/// thread may be the one holding the lock.
+fn original_name(base: usize) -> Option<String> {
+    let names = match IMAGE_NAMES.try_lock() {
+        Ok(names) => names,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    names
+        .iter()
+        .find(|(b, _)| *b == base)
+        .map(|(_, n)| n.clone())
+}
+
+/// `name+rva`, then the original name where it differs.
+fn module_text(name: &str, rva: usize, original: Option<&str>) -> String {
+    match original {
+        Some(original) if !original.eq_ignore_ascii_case(name) => {
+            format!("{name}+{rva:#x} ({original})")
+        }
+        _ => format!("{name}+{rva:#x}"),
+    }
 }
 
 fn module_of(address: usize) -> Option<String> {
@@ -1085,7 +1138,94 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    let original = original_name(module as usize);
+    Some(module_text(
+        name,
+        address - module as usize,
+        original.as_deref(),
+    ))
+}
+
+/// `STATUS_COMMITMENT_LIMIT`: Windows refused memory because RAM plus the
+/// paging file were spoken for.
+const STATUS_COMMITMENT_LIMIT: u64 = 0xC000_012D;
+
+/// The commit charge when the exception was reported: a title whose
+/// allocation the host refused at the commit limit usually faults soon
+/// after on the null it got, and the report alone would not say so. Also
+/// names the registers holding `STATUS_COMMITMENT_LIMIT`, which a refused
+/// allocation leaves behind.
+fn commit_line(context: &CONTEXT) -> String {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+        PROCESS_MEMORY_COUNTERS,
+    };
+    let mut system = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+    let system = (unsafe { K32GetPerformanceInfo(&mut system, system.cb) } != 0).then(|| {
+        (
+            system.CommitTotal * system.PageSize >> 20,
+            system.CommitLimit * system.PageSize >> 20,
+        )
+    });
+    let mut process = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: as above, for this process.
+    let process =
+        (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, process.cb) } != 0)
+            .then_some(process.PagefileUsage >> 20);
+    let registers = [
+        ("rax", context.Rax),
+        ("rbx", context.Rbx),
+        ("rcx", context.Rcx),
+        ("rdx", context.Rdx),
+        ("rsi", context.Rsi),
+        ("rdi", context.Rdi),
+        ("r8", context.R8),
+        ("r9", context.R9),
+        ("r10", context.R10),
+        ("r11", context.R11),
+        ("r12", context.R12),
+        ("r13", context.R13),
+        ("r14", context.R14),
+        ("r15", context.R15),
+    ];
+    let holding: Vec<_> = registers
+        .iter()
+        .filter(|(_, value)| *value == STATUS_COMMITMENT_LIMIT)
+        .map(|(name, _)| *name)
+        .collect();
+    commit_text(system, process, &holding)
+}
+
+/// See [`commit_line`]. `system` is (in use, limit) in MiB, `process` this
+/// process's own commit in MiB.
+fn commit_text(system: Option<(usize, usize)>, process: Option<usize>, holding: &[&str]) -> String {
+    let mut text = match system {
+        Some((used, limit)) => {
+            let percent = used * 100 / limit.max(1);
+            format!("  commit: {used} of {limit} MiB in use on the PC ({percent}%)")
+        }
+        None => "  commit: the PC's not known".to_owned(),
+    };
+    if let Some(own) = process {
+        text.push_str(&format!(", {own} MiB of it ours"));
+    }
+    if system.is_some_and(|(used, limit)| used * 100 >= limit * 95) {
+        text.push_str("; at the limit: memory asked for now is refused (null)");
+    }
+    if !holding.is_empty() {
+        text.push_str(&format!(
+            "; {} holds STATUS_COMMITMENT_LIMIT (0xc000012d): an allocation was refused at the commit limit",
+            holding.join(", ")
+        ));
+    }
+    text
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1136,6 +1276,77 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
+
+    #[test]
+    fn module_text_adds_the_shipped_name_of_a_cached_image() {
+        let cached = "zip-image-2d3fbea0ca5034e7.dll";
+        assert_eq!(
+            module_text(cached, 0x1cef4, Some("middleware.dll")),
+            "zip-image-2d3fbea0ca5034e7.dll+0x1cef4 (middleware.dll)"
+        );
+        assert_eq!(
+            module_text(cached, 0x10, None),
+            "zip-image-2d3fbea0ca5034e7.dll+0x10"
+        );
+        assert_eq!(
+            module_text("ntdll.dll", 0x10, Some("NTDLL.DLL")),
+            "ntdll.dll+0x10"
+        );
+    }
+
+    #[test]
+    fn locate_names_a_recorded_image() {
+        // This test binary stands in for a title image.
+        let base = {
+            let mut module: HMODULE = std::ptr::null_mut();
+            // SAFETY: looks up the module holding this function.
+            let found = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    module_text as *const () as *const u16,
+                    &mut module,
+                )
+            };
+            assert_ne!(found, 0);
+            module as usize
+        };
+        let at = module_text as *const () as usize;
+        name_image(base, "shipped-name.dll");
+        assert!(
+            locate(at).ends_with(" (shipped-name.dll)"),
+            "{}",
+            locate(at)
+        );
+        forget_image_name(base);
+        assert!(!locate(at).contains("shipped-name.dll"), "{}", locate(at));
+    }
+
+    #[test]
+    fn commit_text_says_when_the_pc_ran_out() {
+        let calm = commit_text(Some((20_000, 40_000)), Some(9_000), &[]);
+        assert_eq!(
+            calm,
+            "  commit: 20000 of 40000 MiB in use on the PC (50%), 9000 MiB of it ours"
+        );
+        let full = commit_text(Some((39_000, 40_000)), None, &["r11"]);
+        assert!(full.contains("(97%)"), "{full}");
+        assert!(full.contains("at the limit"), "{full}");
+        assert!(full.contains("r11 holds STATUS_COMMITMENT_LIMIT"), "{full}");
+        let unknown = commit_text(None, None, &[]);
+        assert_eq!(unknown, "  commit: the PC's not known");
+    }
+
+    #[test]
+    fn commit_line_finds_the_status_in_registers() {
+        // SAFETY: a zeroed CONTEXT is valid plain data.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.R11 = STATUS_COMMITMENT_LIMIT;
+        let text = commit_line(&context);
+        assert!(text.starts_with("  commit: "), "{text}");
+        assert!(text.contains("r11 holds STATUS_COMMITMENT_LIMIT"), "{text}");
+        assert!(!text.contains("rax"), "{text}");
+    }
 
     #[test]
     fn concurrent_crash_records_stay_together() {
