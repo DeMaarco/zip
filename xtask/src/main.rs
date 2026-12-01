@@ -3,6 +3,7 @@
 mod agility;
 mod fidelityfx;
 mod policy;
+mod runlog;
 #[cfg(test)]
 mod switches;
 
@@ -52,6 +53,13 @@ enum Cmd {
         #[arg(long)]
         diag: bool,
     },
+    /// What a run's log says, in a few lines: frame rate while playing,
+    /// the card's memory, dropped draws and why, the pipelines the title
+    /// went without, warnings.
+    Log {
+        /// The log. Default: `logs/run.log`, where the launcher writes it.
+        path: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -79,6 +87,9 @@ fn main() -> Result<()> {
         }
         Cmd::Fidelityfx => fidelityfx::run(&root).map(drop),
         Cmd::Build { diag } => build(&root, diag),
+        Cmd::Log { path } => {
+            runlog::run(&path.unwrap_or_else(|| root.join("logs").join("run.log")))
+        }
     }
 }
 
