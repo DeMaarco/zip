@@ -1789,10 +1789,12 @@ impl Upload {
 /// owns until it is reset, which the CPU writes and the GPU reads at the
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
-/// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+/// `E_NOTIMPL` as a pointer). Both arguments are 32-bit in the gen9 header
+/// (`AllocateFromCommandAllocatorX`): the upper halves of their registers
+/// are not the caller's to set, so they are not read.
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -2689,6 +2691,18 @@ mod tests {
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };
         assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
+        // The arguments are 32-bit: what the caller leaves in the upper
+        // halves of the registers is not read.
+        #[cfg(target_arch = "x86_64")]
+        {
+            type Wide = extern "system" fn(This, u64, u64) -> *mut u8;
+            // SAFETY: the same calling convention; on x86-64 the 32-bit
+            // arguments are the low halves of the registers passed.
+            let wide: Wide = unsafe { std::mem::transmute(allocate_upload as *const ()) };
+            let p = wide(list, 0xdead_beef_0000_0028, 0x1234_5678_0000_0100);
+            assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
+        }
+
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
         assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());
