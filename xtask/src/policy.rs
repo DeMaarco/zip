@@ -39,6 +39,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "fidelityfx/amd_fidelityfx_upscaler_dx12.dll",
         "AMD's signed PC FSR upscaler (FSR SDK v2.4.0), which FSR 4K runs on; AMD's license allows redistributing it in binary form (third_party/AMD-FidelityFX-SDK-LICENSE.md). `cargo xtask fidelityfx` fetches and checks it (owner's decision, 2026-12-01)",
     ),
+    (
+        "fidelityfx/amd_fidelityfx_framegeneration_dx12.dll",
+        "AMD's signed PC FSR frame generation (FSR SDK v2.4.0), which ZIP_FIDELITYFX_FRAMEGEN runs on; same license and command as the upscaler (owner's decision, 2026-12-01)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.

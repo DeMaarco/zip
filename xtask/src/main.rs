@@ -39,13 +39,13 @@ enum Cmd {
         #[arg(long)]
         target_dir: Option<PathBuf>,
     },
-    /// Put AMD's PC FSR upscaler (`amd_fidelityfx_upscaler_dx12.dll`, FSR
-    /// SDK v2.4.0, signed, hash-checked) in `fidelityfx/`, where `zip` and
-    /// the launcher look for it, if it is missing or another build.
+    /// Put AMD's PC FSR upscaler and frame generation DLLs (FSR SDK
+    /// v2.4.0, signed, hash-checked) in `fidelityfx/`, where `zip` and the
+    /// launcher look for them, where one is missing or another build.
     Fidelityfx,
     /// Build `zip` and `zip-launcher` (release) and put
     /// `zip-launcher.exe` in the project root, where it finds the build;
-    /// first, `fidelityfx` if the upscaler is not there.
+    /// first, `fidelityfx` if a DLL there is missing.
     Build {
         /// Build `zip` with the diagnostics profile too (`--profile diag
         /// --features diagnostics`); the launcher offers both.
