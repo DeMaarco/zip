@@ -448,7 +448,12 @@ pub(crate) fn compute_vram_policy(
             card_buffers_min_kb: 128,
             card_buffers_max_mb: (budget_mb / 5).clamp(1536, 2560),
             card_windows_mb: if series_s { 1536 } else { 1024 },
-            card_windows_percent: 84,
+            // As on 16 GB cards (below): at 84 % an RX 7700 XT (budget 9.8 GB,
+            // Series S, FSR 1080p) had the card at 9.2-9.7 GB, 3.4 GB of it
+            // moved into the PC's memory and 5.6 M texture uploads refused in
+            // 11 minutes (2026-12-01). 70 % as there; not measured on a 12 GB
+            // card yet (`ZIP_CARD_WINDOWS_PERCENT=84` goes back).
+            card_windows_percent: 70,
             windows_bar_mb: if series_s { 2048 } else { 1536 },
             windows_bar_percent: 85,
             pool_reclaim_percent: 88,
@@ -703,6 +708,8 @@ mod tests {
         assert_eq!(p8.texture_room_percent, 65);
         assert_eq!(p8.targets_room_mb, 2048);
         assert_eq!(p8.card_buffers_max_mb, 768);
+        // 12 GB GPU: windows bounded as on 16 GB cards, so textures keep room.
+        assert_eq!(p12.card_windows_percent, 70);
         // 16 GB GPU on 16 GB RAM evicts idle textures at 86% while keeping 94% room_pct
         // so `resource::room()` never false-latches `!room` at 12.8/14.9 GB VRAM.
         assert_eq!(p16_16ram.texture_keep_percent, 86);
