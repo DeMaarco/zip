@@ -1665,8 +1665,43 @@ fn bfe_signed_and_unsigned_match_rdna2() {
     }
 }
 
+/// s_lshl1..4_add_u32: the sum, and SCC whether the 64-bit sum
+/// `(src0 << n) + src1` overflows 32 bits (RDNA2 ISA), not whether the
+/// result is not zero.
+#[test]
+fn s_lshl_add_sets_scc_to_the_carry_out() {
+    const CARRY: u32 = 0xAAAA_5555;
+    const NONE: u32 = 0x1111_2222;
+    let pairs: [(u32, u32); 6] = [
+        (1, 1),
+        (0, 0),
+        (0x8000_0000, 0),
+        (0x4000_0000, 0),
+        (0x7FFF_FFFF, 2),
+        (0x0FFF_FFFF, 0xF000_0000),
+    ];
+    for n in 1u32..=4 {
+        let op = 0x2D + n as u8;
+        let sum = build_valu_cs(&[sop2(op, 6, 0, 1), vop1(0x001, 0, sgpr(6))]);
+        let scc = build_valu_cs(&[sop2(op, 6, 0, 1), sop2(0x0A, 7, 2, 3), vop1(0x001, 0, sgpr(7))]);
+        let inputs: Vec<[u32; 4]> = pairs.iter().map(|&(a, b)| [a, b, CARRY, NONE]).collect();
+        run_cases(&sum, &inputs, |backend, i, _, got| {
+            let (a, b) = pairs[i];
+            let want = (a << n).wrapping_add(b);
+            assert_eq!(got, want, "{backend}: s_lshl{n}_add_u32({a:#x}, {b:#x})");
+        });
+        run_cases(&scc, &inputs, |backend, i, _, got| {
+            let (a, b) = pairs[i];
+            let carry = (u64::from(a) << n) + u64::from(b) > u64::from(u32::MAX);
+            let want = if carry { CARRY } else { NONE };
+            assert_eq!(got, want, "{backend}: s_lshl{n}_add_u32({a:#x}, {b:#x}) SCC");
+        });
+    }
+}
+
 #[test]
 fn f16_omod_applies_before_clamp() {
+
     // VOP3 v_add_f16 (0x132 = 0x100 + VOP2 0x32): v0 = (v1 + v2) * omod [clamp]
     let mul2 = build_valu_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), 0, 0, 0, 1, false));
     let mul4 = build_valu_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), 0, 0, 0, 2, false));
