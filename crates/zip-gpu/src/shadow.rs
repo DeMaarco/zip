@@ -6108,7 +6108,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
-    {
+    let (key, entry_end) = {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
@@ -6119,13 +6119,53 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 }
                 return Some(shadow.clone());
             }
-            Some(_) => {}
+            Some((key, entry)) => (*key, entry.end),
             None => {
                 drop(map);
                 return loose(address, end, len <= 1, any);
             }
         }
+    };
+    // Copies placed in the title's memory (`ZIP_PORT_CONSTANTS=1`,
+    // `ZIP_INPLACE=2`; off by default) are made under the write lock, as
+    // before.
+    if crate::port::on() || crate::inplace::level() >= 2 {
+        return lookup_locked(address, end, len, any);
     }
+    // The host buffer is made outside `BUFFERS`'s write lock: its creation
+    // and the residency wait take 0.5 to 2.2 ms, during which every list
+    // thread looking a buffer up stood at the lock (ReVIctory: 7.48 ms a
+    // frame of waits, 0 after). A copy another thread put there first wins
+    // and this one goes, outside the lock; an entry that went or changed
+    // meanwhile is looked up again under the lock.
+    let made = Arc::new(host_copy_of(key.0, entry_end - key.0)?);
+    let mut map = buffers();
+    match map.get_mut(&key) {
+        Some(Entry { shadow: Some(existing), .. }) => {
+            let existing = existing.clone();
+            drop(map);
+            Some(existing)
+        }
+        Some(entry) if entry.end == entry_end => {
+            // (Registered before any thread can find it, as before.)
+            if made.card.is_some() {
+                register_carded(&made);
+            }
+            entry.shadow = Some(made.clone());
+            Some(made)
+        }
+        _ => {
+            drop(map);
+            drop(made);
+            lookup_locked(address, end, len, any)
+        }
+    }
+}
+
+/// [`lookup`] with the host copy made under `BUFFERS`'s write lock: copies
+/// placed in the title's memory, and a buffer whose entry changed while its
+/// copy was made outside the lock.
+fn lookup_locked(address: u64, end: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
@@ -6158,81 +6198,91 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        // Try placing big title buffers directly into local VRAM first when
-        // `ZIP_SEND_OWN` allows plain host-heap CPU backing: avoids
-        // allocating a duplicate WDDM `NON_LOCAL` shared buffer and eliminates
-        // 64 KiB padding on thousands of small card buffers.
-        let (buffer, data, card) = if card_cpu_heap_ok()
-            && let Some(on_card) = card_for(size)
-        {
-            crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "a buffer's host copy is in the card's memory"
-            );
-            let alloc_len = (len as usize).max(64).next_multiple_of(64);
-            let mut cpu = vec![0u8; alloc_len].into_boxed_slice();
-            let data = cpu.as_mut_ptr();
-            let card = Card {
-                cpu: CardCpu::Cpu(cpu),
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                size,
-            };
-            (on_card, data, Some(card))
-        } else {
-            let (buffer, data) = host()?.shared_buffer(size)?;
-            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-            // A big one, with `cards`: shaders get a buffer in the card's own
-            // memory, and the one just made is the CPU's side.
-            match card_for(size) {
-                Some(on_card) => {
-                    crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                    tracing::info!(
-                        start = format_args!("{:#x}", key.0),
-                        len,
-                        "a buffer's host copy is in the card's memory"
-                    );
-                    let card = Card {
-                        cpu: CardCpu::Gpu(buffer),
-                        before: Mutex::default(),
-                        dirty: Mutex::default(),
-                        sent: Mutex::default(),
-                        touched: Default::default(),
-                        size,
-                    };
-                    (on_card, data, Some(card))
-                }
-                None => (buffer, data, None),
-            }
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
-        }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
+        let shadow = Arc::new(host_copy_of(key.0, len)?);
         if shadow.card.is_some() {
             register_carded(&shadow);
         }
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
+}
+
+/// A host copy (not placed in the title's memory) of the title buffer at
+/// `start`, `len` bytes: in the PC's memory, or with `cards` a buffer in the
+/// card's memory beside its CPU side.
+fn host_copy_of(start: u64, len: u64) -> Option<Shadow> {
+    // Rounded up so that views ending in the buffer's last 256 bytes fit.
+    // Shaders write some buffers (unordered access), so not upload memory.
+    let size = len.next_multiple_of(1 << 16);
+    // Try placing big title buffers directly into local VRAM first when
+    // `ZIP_SEND_OWN` allows plain host-heap CPU backing: avoids
+    // allocating a duplicate WDDM `NON_LOCAL` shared buffer and eliminates
+    // 64 KiB padding on thousands of small card buffers.
+    let (buffer, data, card) = if card_cpu_heap_ok()
+        && let Some(on_card) = card_for(size)
+    {
+        crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
+        tracing::info!(
+            start = format_args!("{:#x}", start),
+            len,
+            "a buffer's host copy is in the card's memory"
+        );
+        let alloc_len = (len as usize).max(64).next_multiple_of(64);
+        let mut cpu = vec![0u8; alloc_len].into_boxed_slice();
+        let data = cpu.as_mut_ptr();
+        let card = Card {
+            cpu: CardCpu::Cpu(cpu),
+            before: Mutex::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            size,
+        };
+        (on_card, data, Some(card))
+    } else {
+        let (buffer, data) = host()?.shared_buffer(size)?;
+        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
+        // A big one, with `cards`: shaders get a buffer in the card's own
+        // memory, and the one just made is the CPU's side.
+        match card_for(size) {
+            Some(on_card) => {
+                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
+                tracing::info!(
+                    start = format_args!("{:#x}", start),
+                    len,
+                    "a buffer's host copy is in the card's memory"
+                );
+                let card = Card {
+                    cpu: CardCpu::Gpu(buffer),
+                    before: Mutex::default(),
+                    dirty: Mutex::default(),
+                    sent: Mutex::default(),
+                    touched: Default::default(),
+                    size,
+                };
+                (on_card, data, Some(card))
+            }
+            None => (buffer, data, None),
+        }
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(
+            start = format_args!("{:#x}", start),
+            len,
+            "large buffer copied to the host"
+        );
+    } else {
+        tracing::debug!(
+            start = format_args!("{:#x}", start),
+            len,
+            "buffer copied to the host"
+        );
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = card;
+    Some(shadow)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
