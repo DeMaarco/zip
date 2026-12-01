@@ -106,6 +106,10 @@ fn reports_malformed_environment_in_both_translate_modes() {
                 .current_dir(temp.path())
                 .env_remove("ZIP_CONFIG")
                 .env_remove("ZIP_EMIT_DUMP")
+                // Warnings and above only: stderr then holds what this test
+                // is about and not zip's first log line (its version, at
+                // info), nor what a ZIP_LOG left in the environment asks for.
+                .env("ZIP_LOG", "warn")
                 .env("ZIP_CACHE_DIR", temp.path().join("cache"))
                 .env("ZIP_DATA_DIR", temp.path().join("data"))
                 .env("ZIP_HOST_WAVE", invalid)
