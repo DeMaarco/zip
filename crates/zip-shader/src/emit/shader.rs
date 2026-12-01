@@ -118,6 +118,8 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// `ForceEarlyDepthStencil` (HLSL's `[earlydepthstencil]`): no feature bit.
+    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -209,7 +211,21 @@ thread_local! {
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether a pixel program whose stage data asks for the depth and stencil
+/// tests before it runs is declared so on the host too
+/// (`ZIP_EARLY_DEPTH=0`: not, as before). Without it a host tests after any
+/// program that writes an unordered view, and what the test would have
+/// refused has written by then: the title's `PS_AlphaPrepass` put a window's
+/// depth and motion over the character in front of it, and the temporal
+/// passes smeared the character in the window's shape. Part of the
+/// translation: the shader cache keys on the switch.
+pub fn early_depth() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIP_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
 /// Renderer port 5 (`ZIP_PORT_CBV=1`; off by default): constant buffers are read as raw
+
 /// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
 /// so the host can give the card the title's bytes where they are (16-byte aligned, which a
 /// constant buffer view cannot take) instead of a copy made at every submission. The host's

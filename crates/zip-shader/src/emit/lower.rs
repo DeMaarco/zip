@@ -1914,6 +1914,16 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+/// Whether the depth and stencil tests come before the program runs
+/// (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12). Not for one with a
+/// depth or stencil output, which the test needs (the title has none such).
+pub(crate) fn tests_before(io: &StageIo, outputs: &[SigElement]) -> bool {
+    let StageIo::Ps { db_shader_control, .. } = io else {
+        return false;
+    };
+    db_shader_control >> 12 & 1 != 0 && !outputs.iter().any(|e| matches!(e.kind, 17..=20))
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -1957,6 +1967,10 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if super::shader::early_depth() && tests_before(&x.native.io, &s.outputs) {
+            s.flags |= flags::EARLY_DEPTH;
+        }
+
         if let Some(keep) = keep {
             if x.native.stage == HwStage::Ps {
                 prune_signature(&mut s.inputs, keep);
