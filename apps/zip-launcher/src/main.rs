@@ -1029,7 +1029,10 @@ impl eframe::App for Launcher {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Zip");
+                ui.horizontal(|ui| {
+                    ui.heading("Zip");
+                    ui.weak(format!("versión {VERSION}"));
+                });
                 ui.add_space(4.0);
                 self.build_picker(ui);
                 ui.separator();
@@ -1121,10 +1124,14 @@ impl eframe::App for Launcher {
     }
 }
 
+/// The workspace's version, shown in the title bar and beside the heading
+/// so a report says which build it came from.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Zip Launcher")
+            .with_title(format!("Zip Launcher {VERSION}"))
             .with_inner_size([680.0, 600.0])
             .with_min_inner_size([520.0, 420.0]),
         ..Default::default()

@@ -195,6 +195,8 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 
 fn main() -> Result<()> {
     zip_core::logging::init("info");
+    // First in the log, so a run's log says which build made it.
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "zip");
     // The audio recorder `run` starts for `ZIP_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if zip_hle::modules::audio::capture::child() {
