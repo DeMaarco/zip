@@ -103,7 +103,23 @@ fn fft(data: &mut [Complex], inverse: bool) {
     }
 }
 
+/// Whether a filter partition is read from the first half of its window
+/// (`ZIP_DSP_FIRST_HALF=1`; off): every tap a block late, as before
+/// ([`Convolver::new`]).
+fn first_half() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("ZIP_DSP_FIRST_HALF").is_some_and(|v| v == "1"))
+    }
+}
+
 /// One stream's convolution state.
+
 pub(crate) struct Convolver {
     block: usize,
     fft_len: usize,
@@ -166,17 +182,23 @@ impl Convolver {
                 for bin in 1..block {
                     spectrum[fft_len - bin] = spectrum[bin].conj();
                 }
-                // The title's partitions are windows of 2 * `block` samples
-                // a `block` apart (each one's second half is the next one's
-                // first: measured on build 1.0.2.1's IRs). The overlap-add
-                // below wants `block` samples zero-padded: keep the first
-                // half of each window, the next partition holds the rest.
+                // Partition `filter` is the window of taps
+                // (`filter` - 1) * `block` .. (`filter` + 1) * `block`: the
+                // partition before it, then its own (taps before 0 are
+                // zero). Found by feeding the SDK's response transform tool
+                // known impulses (ReVIctory, docs/xbox-api-notes.md): a unit
+                // impulse at tap 0 makes block 0's bins (+1, -1, +1, ...),
+                // the middle of its window, and block 1's all +1. The
+                // overlap-add below wants `block` samples zero-padded: keep
+                // the second half of each window, its own taps. (The first
+                // half, read before, put every tap one block late;
+                // `ZIP_DSP_FIRST_HALF=1` reads it again.)
                 fft(&mut spectrum, true);
-                for sample in &mut spectrum[block..] {
-                    *sample = Complex::default();
-                }
-                for sample in &mut spectrum[..block] {
-                    *sample = Complex::new(sample.re, 0.0);
+                let from = if first_half() { 0 } else { block };
+                for i in 0..block {
+                    let tap = spectrum[from + i].re;
+                    spectrum[i] = Complex::new(tap, 0.0);
+                    spectrum[block + i] = Complex::default();
                 }
                 fft(&mut spectrum, false);
                 per_block.push(spectrum);
@@ -271,16 +293,19 @@ impl Convolver {
 }
 
 /// Builds the console's frequency-domain IR from a time-domain filter, for
-/// the tests. `block` complex pairs are stored per filter block.
+/// the tests, as the SDK's tool does: block `k` holds the first `block`
+/// bins of the 2 * `block` point FFT of taps (k - 1) * `block` ..
+/// (k + 1) * `block`, one block more than the filter has partitions.
 #[cfg(test)]
 pub(crate) fn encode_ir(time: &[f32], block: usize) -> Vec<f32> {
-    let blocks = time.len() / block;
+    let blocks = time.len().div_ceil(block) + 1;
     let mut out = Vec::with_capacity(blocks * block * 2);
     for block_index in 0..blocks {
-        let slice = &time[block_index * block..(block_index + 1) * block];
         let mut spectrum = vec![Complex::default(); block * 2];
-        for (i, &sample) in slice.iter().enumerate() {
-            spectrum[i] = Complex::new(sample, 0.0);
+        for (i, slot) in spectrum.iter_mut().enumerate() {
+            let tap = (block_index * block + i).checked_sub(block);
+            let sample = tap.and_then(|t| time.get(t)).copied().unwrap_or(0.0);
+            *slot = Complex::new(sample, 0.0);
         }
         fft(&mut spectrum, false);
         for value in &spectrum[..block] {
@@ -325,8 +350,40 @@ mod tests {
         output
     }
 
+    /// What the SDK's response transform tool makes of a unit impulse at
+    /// tap 0, for blocks of `P` frames (read back from its output by
+    /// ReVIctory, docs/xbox-api-notes.md): block 0 holds the alternating
+    /// (+1, -1, +1, ...) bins of an impulse at the middle of its 2P window,
+    /// block 1 all +1, an impulse at its start, and the last block is zero.
+    /// Such a response passes the input through, not one block late.
+    #[test]
+    fn the_sdk_s_unit_impulse_passes_the_input_through() {
+        const BLOCK: usize = 512;
+        let mut ir = vec![0.0f32; 3 * BLOCK * 2];
+        for bin in 0..BLOCK {
+            ir[2 * bin] = if bin % 2 == 0 { 1.0 } else { -1.0 };
+            ir[BLOCK * 2 + 2 * bin] = 1.0;
+        }
+        let mut convolver = Convolver::new(&ir, ir.len(), BLOCK, 1, false).unwrap();
+        let input: Vec<f32> = (0..BLOCK * 3).map(|i| ((i * 7919) % 97) as f32 / 97.0 - 0.5).collect();
+        let mut output = vec![0.0f32; input.len()];
+        for (block_index, chunk) in input.chunks(BLOCK).enumerate() {
+            assert!(convolver.process(
+                chunk,
+                &mut output[block_index * BLOCK..(block_index + 1) * BLOCK],
+                [1.0, 1.0],
+                false,
+                false,
+            ));
+        }
+        // (The left out Nyquist bin is off by a fraction of a percent.)
+        let error = output.iter().zip(&input).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(error < 5e-3, "largest error {error}");
+    }
+
     #[test]
     fn fft_round_trips_a_real_signal() {
+
         let mut values: Vec<Complex> = (0..16)
             .map(|i| Complex::new((i as f32 * 0.3).sin(), 0.0))
             .collect();
@@ -429,25 +486,12 @@ mod tests {
         assert!(!convolver.process(&short, &mut output, [1.0, 1.0], false, false));
     }
 
-    /// The IR as build 1.0.2.1 of the title hands it over: partition `k`
-    /// is the spectrum of `time[k * block..k * block + 2 * block]` (2-block
-    /// windows a block apart), and one last partition starts with the word
-    /// 0xfffface1.
+    /// The IR as the title hands it over: the SDK tool's blocks
+    /// ([`encode_ir`]: 2-block windows a block apart, each the partition
+    /// before and its own), and one last partition that starts with the
+    /// word 0xfffface1 (its reduction table).
     fn title_ir(time: &[f32], block: usize) -> Vec<f32> {
-        let blocks = time.len() / block;
-        let mut out = Vec::with_capacity((blocks + 1) * block * 2);
-        for block_index in 0..blocks {
-            let mut spectrum = vec![Complex::default(); block * 2];
-            for (i, slot) in spectrum.iter_mut().enumerate() {
-                let sample = time.get(block_index * block + i).copied().unwrap_or(0.0);
-                *slot = Complex::new(sample, 0.0);
-            }
-            fft(&mut spectrum, false);
-            for value in &spectrum[..block] {
-                out.push(value.re);
-                out.push(value.im);
-            }
-        }
+        let mut out = encode_ir(time, block);
         let mut trailer = vec![0.0f32; block * 2];
         trailer[0] = f32::from_bits(0xffff_ace1);
         out.extend(trailer);
