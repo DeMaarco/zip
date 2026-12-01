@@ -613,16 +613,106 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// Whether an integer view gets a null view rather than the gray stand-in
+/// (`ZIP_NEUTRAL_KINDS`, on; `0`: the stand-in, as before): a float texture
+/// read through an integer view is a type the host does not define.
+fn neutral_kinds() -> bool {
+    crate::toggled!("ZIP_NEUTRAL_KINDS")
+}
+
+/// Whether a view of a format read as numbers gets a null view rather than
+/// the gray stand-in (`ZIP_STANDIN_PICTURES`, on; `0`: the stand-in, as
+/// before): see [`gray_fits`].
+fn standin_pictures() -> bool {
+    crate::toggled!("ZIP_STANDIN_PICTURES")
+}
+
+/// Whether DXGI `format` (the host's numbering) is read as integers.
+fn integer_format(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_R32G32B32A32_UINT
+            | DXGI_FORMAT_R32G32B32A32_SINT
+            | DXGI_FORMAT_R32G32B32_UINT
+            | DXGI_FORMAT_R32G32B32_SINT
+            | DXGI_FORMAT_R16G16B16A16_UINT
+            | DXGI_FORMAT_R16G16B16A16_SINT
+            | DXGI_FORMAT_R32G32_UINT
+            | DXGI_FORMAT_R32G32_SINT
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            | DXGI_FORMAT_R10G10B10A2_UINT
+            | DXGI_FORMAT_R8G8B8A8_UINT
+            | DXGI_FORMAT_R8G8B8A8_SINT
+            | DXGI_FORMAT_R16G16_UINT
+            | DXGI_FORMAT_R16G16_SINT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+            | DXGI_FORMAT_R8G8_UINT
+            | DXGI_FORMAT_R8G8_SINT
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SINT
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SINT
+    )
+}
+
+/// Whether gray (0.5 in every channel) is a fair stand-in for a texture of
+/// DXGI `format` (the host's numbering): colour formats, and the
+/// block-compressed ones. Not
+/// - 16- and 32-bit float and 16-bit normalized formats of one or two
+///   channels, and 32-bit ones of more: heights, distances, depths,
+///   look-up tables. Numbers: 0.5 is a value among them like any other. The
+///   occlusion image the title's depth pyramid begins with
+///   (`CS_InitDepthPyramidWithCpuOcclusion3x3`, 128x72 R32_FLOAT) is one:
+///   its depths are linear, about 1 to 2,300, so 0.5 is nearer than
+///   anything in it;
+/// - depth formats as they are read;
+/// - signed formats: 0 is their middle (a flat normal), which is what the
+///   null view gives.
+fn gray_fits(format: u32) -> bool {
+    !matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32B32_FLOAT
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_D16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_BC4_SNORM
+            | DXGI_FORMAT_BC5_SNORM
+    )
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
-/// view is a 2D texture's or an array's; else a null one of its kind.
+/// view is a 2D texture's or an array's of a format gray stands for
+/// ([`neutral_kinds`], [`standin_pictures`]); else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    let (format, dimension) = match view {
+        View::Shader(_, Some(desc)) => (desc[0], desc[1]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[0], desc[1]),
+        _ => (0, 0),
     };
+    let format = crate::resource::pc_format(format);
+    let integer = neutral_kinds() && integer_format(format);
+    let data = !integer && standin_pictures() && !gray_fits(format);
+    let dimension = if integer || data { 0 } else { dimension };
     let desc = match dimension {
         TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -5990,7 +6080,17 @@ mod tests {
             assert!(neutral_for(&view(5), at).is_some());
             assert!(neutral_for(&view(9), at).is_none());
             assert!(neutral_for(&view(8), at).is_none());
+            // Integer views and formats read as numbers get a null view;
+            // a colour format the stand-in.
+            let of = |format| View::Shader(0, Some([format, 4, 5768, 0, 0, 1, 0, 1, 0, 0]));
+            assert!(neutral_for(&of(42), at).is_none(), "R32_UINT");
+            assert!(neutral_for(&of(41), at).is_none(), "R32_FLOAT");
+            assert!(neutral_for(&of(31), at).is_none(), "R8G8B8A8_SNORM");
+            assert!(neutral_for(&of(28), at).is_some(), "R8G8B8A8_UNORM");
+            assert!(integer_format(42) && !integer_format(28));
+            assert!(!gray_fits(41) && gray_fits(28) && gray_fits(98));
             assert!(host.device.GetDeviceRemovedReason().is_ok());
+
         }
     }
 
