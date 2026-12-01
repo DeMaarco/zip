@@ -1311,8 +1311,8 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+const fn queue_table(newer: bool) -> [*const (); QUEUE_SLOTS] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, QUEUE_SLOTS>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1322,12 +1322,26 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+/// The GDK's gen9 header has 38 queue slots in the newer layout (the last
+/// two, live debugging and WaitX at 0x128, only there); the table is longer
+/// still, so that a method past it logs as missing instead of jumping past
+/// the table.
+const QUEUE_SLOTS: usize = 44;
+
+static FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both layouts reach past the newer one's last slot (WaitX, 0x128).
+    #[test]
+    fn queue_tables_reach_past_the_newest_layout() {
+        assert!(FUNCTIONS.0.len() * 8 > 0x128);
+        assert!(NEWER_FUNCTIONS.0.len() * 8 > 0x128);
+    }
+
     use crate::object::slot;
 
     /// Where a queue's signal is: newer layouts have it two slots later.
