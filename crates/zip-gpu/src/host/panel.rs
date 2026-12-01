@@ -5,11 +5,20 @@
 //! carries them. Made again twice a second from the counters of the frame-rate
 //! line, memory and textures; a frame itself only copies the box out of a
 //! buffer in the card's memory onto the swap chain's buffer.
+//!
+//! The picture is painted on the CPU ([`Canvas`]): shapes with smooth edges
+//! by `tiny-skia`, text by `ab_glyph` from a font of the system ([`face`]).
+//! Nothing of it reaches the card but the finished box, as before: no
+//! pipeline, no shader, no blending there. Without a font the text is the
+//! 5x7 dots this file carries ([`glyph`]; `ZIP_PANEL_FONT=0` asks for them).
 
-use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use ab_glyph::{Font, ScaleFont};
+use tiny_skia::{FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, SpreadMode, Stroke, Transform};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -26,7 +35,7 @@ const GLYPH: (u32, u32) = (5, 7);
 
 /// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
 const BASE_W: u32 = 570;
-const BASE_H: u32 = 138;
+const BASE_H: u32 = 150;
 
 /// Logical dimensions of the automatic shader-compilation banner.
 const BANNER_W: u32 = 480;
@@ -39,18 +48,32 @@ const HISTORY: usize = 172;
 /// at most a second old.
 const UPLOADS: usize = 4;
 
-// Palette (sRGB 0..255).
+// Palette (sRGB 0..255): one dark ground, three greys of text by weight,
+// one colour for what is measured (bars, the graph) and the brand's red for
+// what is named (the FPS label, the banner). The limiter's own colours say
+// how bad it is ([`bottleneck`]).
 const BG: [u8; 3] = [14, 14, 16];
-/// Monitoring-overlay text colours: names, values, FPS label.
-const CYAN: [u8; 3] = [120, 220, 230];
-const ORANGE_T: [u8; 3] = [245, 140, 50];
-const PINK: [u8; 3] = [240, 90, 160];
-const BAR_BG: [u8; 3] = [38, 38, 42];
-const WHITE: [u8; 3] = [236, 236, 238];
-const MUTED: [u8; 3] = [150, 150, 156];
-/// AMD red marks the good state (was green); slower frames darker red, spikes gray.
-const YELLOW: [u8; 3] = [196, 62, 66];
-const ORANGE: [u8; 3] = [140, 46, 50];
+/// The ground of a block set apart (the FPS, the graph) and of a bar.
+const CARD: [u8; 3] = [24, 24, 28];
+const BAR_BG: [u8; 3] = [44, 44, 50];
+/// Hairlines: the box's edge, the graph's marks.
+const LINE: [u8; 3] = [48, 48, 54];
+const WHITE: [u8; 3] = [240, 240, 242];
+const SOFT: [u8; 3] = [198, 198, 204];
+const MUTED: [u8; 3] = [136, 136, 146];
+const CYAN: [u8; 3] = [104, 212, 226];
+const RED: [u8; 3] = [226, 74, 78];
+const RED_DARK: [u8; 3] = [140, 46, 50];
+const WARN: [u8; 3] = [245, 190, 60];
+const BAD: [u8; 3] = [240, 80, 80];
+const OK: [u8; 3] = [110, 220, 120];
+
+/// Sizes of text, as the height from a font's highest to its lowest point
+/// in pixels of the box at 1x (about four thirds of the size a font is
+/// usually named by).
+const SMALL: f32 = 12.5;
+const TEXT: f32 = 15.5;
+const BIG: f32 = 42.0;
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -222,75 +245,382 @@ fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
     }
 }
 
-/// Simple RGB software canvas in logical coordinates (`BASE_W x BASE_H`).
-struct Canvas {
+/// A glyph as it was drawn at one size: how much of each pixel it covers,
+/// and where its picture lies from the pen on the baseline.
+struct Drawn {
+    left: i32,
+    top: i32,
     w: usize,
     h: usize,
-    rgb: Vec<[u8; 3]>,
+    cover: Vec<u8>,
+}
+
+/// The font the text is drawn in, and the glyphs drawn so far: the panel is
+/// painted four times a second with the same few dozen characters at three
+/// sizes, so each is outlined once.
+struct Face {
+    font: ab_glyph::FontVec,
+    drawn: Mutex<HashMap<(char, u32), Option<Arc<Drawn>>>>,
+}
+
+/// The fonts looked for in the system's folder, in turn: Segoe UI Semibold
+/// and its plain weight are on every Windows this runs on; the others are
+/// for a system without them.
+const FONTS: [&str; 5] = ["seguisb.ttf", "segoeui.ttf", "tahoma.ttf", "arial.ttf", "consola.ttf"];
+
+/// The font of the panel's text (`ZIP_PANEL_FONT`: a font file to use
+/// instead, by path or by name in the system's folder; `0`: none). `None`:
+/// no font could be read, and the text is the dots of [`glyph`].
+fn face() -> Option<&'static Face> {
+    static FACE: OnceLock<Option<Face>> = OnceLock::new();
+    FACE.get_or_init(|| {
+        let asked = std::env::var_os("ZIP_PANEL_FONT").filter(|v| !v.is_empty());
+        if asked.as_ref().is_some_and(|v| v == "0") {
+            return None;
+        }
+        let folder = std::env::var_os("WINDIR")
+            .or_else(|| std::env::var_os("SystemRoot"))
+            .map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), std::path::PathBuf::from)
+            .join("Fonts");
+        let read = |file: &std::path::Path| {
+            let font = ab_glyph::FontVec::try_from_vec(std::fs::read(file).ok()?).ok()?;
+            // (A font without digits is no font for this.)
+            (font.glyph_id('0').0 != 0).then(|| Face { font, drawn: Mutex::default() })
+        };
+        let asked = asked.map(std::path::PathBuf::from);
+        let face = asked
+            .iter()
+            .flat_map(|a| [a.clone(), folder.join(a)])
+            .chain(FONTS.iter().map(|name| folder.join(name)))
+            .find_map(|file| read(&file));
+        if face.is_none() {
+            tracing::info!(folder = %folder.display(), "stats panel: no font could be read; its text is drawn in dots");
+        }
+        face
+    })
+    .as_ref()
+}
+
+impl Face {
+    /// `ch` at `px` pixels, drawn now or before; `None`: it has no picture
+    /// (a space).
+    fn drawn(&self, ch: char, px: f32) -> Option<Arc<Drawn>> {
+        let key = (ch, (px * 4.0).round() as u32);
+        let mut all = self.drawn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = all.get(&key) {
+            return known.clone();
+        }
+        let glyph = self.font.glyph_id(ch).with_scale_and_position(px, ab_glyph::point(0.0, 0.0));
+        let drawn = self.font.outline_glyph(glyph).and_then(|outline| {
+            let bounds = outline.px_bounds();
+            let (w, h) = (bounds.width().ceil() as usize, bounds.height().ceil() as usize);
+            if w == 0 || h == 0 || w > 512 || h > 512 {
+                return None;
+            }
+            let mut cover = vec![0u8; w * h];
+            outline.draw(|x, y, c| {
+                let (x, y) = (x as usize, y as usize);
+                if x < w && y < h {
+                    cover[y * w + x] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            });
+            Some(Arc::new(Drawn { left: bounds.min.x.floor() as i32, top: bounds.min.y.floor() as i32, w, h, cover }))
+        });
+        // (The panel's texts are digits, capitals and a few signs: nowhere
+        // near this many.)
+        if all.len() < 4096 {
+            all.insert(key, drawn.clone());
+        }
+        drawn
+    }
+}
+
+/// How many pixels a dot of [`glyph`] is for text of `size`. The dots are
+/// wider than a font's letters, so the rows' text is the smallest: it fits
+/// the room the font's has.
+fn dot(size: f32) -> u32 {
+    if size >= 30.0 {
+        4
+    } else if size >= 18.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// The box's picture as it is painted: coordinates are those of the box at
+/// 1x (`BASE_W` by `BASE_H`), the pixels `scale` times as many, so that at
+/// 2x shapes and text are drawn finer, not doubled.
+struct Canvas {
+    scale: u32,
+    /// Red, green, blue and an alpha that stays whole: the box is opaque.
+    pixels: Pixmap,
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, fill: [u8; 3]) -> Canvas {
-        Canvas { w: w as usize, h: h as usize, rgb: vec![fill; (w * h) as usize] }
+    /// `None`: no picture of that size can be made (none of ours is).
+    fn new(w: u32, h: u32, scale: u32, fill: [u8; 3]) -> Option<Canvas> {
+        let mut pixels = Pixmap::new(w.checked_mul(scale)?, h.checked_mul(scale)?)?;
+        pixels.fill(tiny_skia::Color::from_rgba8(fill[0], fill[1], fill[2], 0xff));
+        Some(Canvas { scale, pixels })
     }
 
-    fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
-        let x1 = (x + w).min(self.w as u32) as usize;
-        let y1 = (y + h).min(self.h as u32) as usize;
-        for yy in (y as usize).min(y1)..y1 {
-            self.rgb[yy * self.w + (x as usize).min(x1)..yy * self.w + x1].fill(color);
+    fn width(&self) -> usize {
+        self.pixels.width() as usize
+    }
+
+    fn height(&self) -> usize {
+        self.pixels.height() as usize
+    }
+
+    fn ink(color: [u8; 3], alpha: u8) -> Paint<'static> {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(color[0], color[1], color[2], alpha);
+        paint.anti_alias = true;
+        paint
+    }
+
+    fn to_pixels(&self) -> Transform {
+        Transform::from_scale(self.scale as f32, self.scale as f32)
+    }
+
+    /// A rectangle; one on whole coordinates has sharp edges.
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 3]) {
+        if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
+            let to = self.to_pixels();
+            self.pixels.fill_rect(rect, &Self::ink(color, 0xff), to, None);
         }
     }
 
-    fn border(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
-        if w == 0 || h == 0 {
+    /// The outline of a rectangle with corners of radius `r`.
+    fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+        // (Numbers only: a path takes nothing else.)
+        let numbers = [x, y, w, h, r].iter().all(|v| v.is_finite());
+        if !numbers || w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let r = r.clamp(0.0, w.min(h) / 2.0);
+        // How far a quarter circle's control points lie from its ends.
+        let k = r * 0.447_715;
+        let mut path = PathBuilder::new();
+        path.move_to(x + r, y);
+        path.line_to(x + w - r, y);
+        path.cubic_to(x + w - k, y, x + w, y + k, x + w, y + r);
+        path.line_to(x + w, y + h - r);
+        path.cubic_to(x + w, y + h - k, x + w - k, y + h, x + w - r, y + h);
+        path.line_to(x + r, y + h);
+        path.cubic_to(x + k, y + h, x, y + h - k, x, y + h - r);
+        path.line_to(x, y + r);
+        path.cubic_to(x, y + k, x + k, y, x + r, y);
+        path.close();
+        path.finish()
+    }
+
+    /// The rectangle `[x, y, w, h]` with round corners, `alpha` of 255 over
+    /// what is there.
+    fn round(&mut self, [x, y, w, h]: [f32; 4], r: f32, color: [u8; 3], alpha: u8) {
+        if let Some(path) = Self::rounded(x, y, w, h, r) {
+            let to = self.to_pixels();
+            self.pixels.fill_path(&path, &Self::ink(color, alpha), FillRule::Winding, to, None);
+        }
+    }
+
+    /// A line of one pixel around `(x, y, w, h)`, inside it.
+    fn border(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 3]) {
+        let one = 1.0 / self.scale as f32;
+        self.rect(x, y, w, one, color);
+        self.rect(x, y + h - one, w, one, color);
+        self.rect(x, y, one, h, color);
+        self.rect(x + w - one, y, one, h, color);
+    }
+
+    /// `values` (0 at the foot of `(x, y, w, h)`, 1 at its top) as a line
+    /// from left to right over a fading ground of its colour.
+    fn graph(&mut self, x: f32, y: f32, w: f32, h: f32, values: &[f32], color: [u8; 3]) {
+        if values.len() < 2 || w <= 0.0 || h <= 0.0 {
             return;
         }
-        self.rect(x, y, w, 1, color);
-        self.rect(x, y + h - 1, w, 1, color);
-        self.rect(x, y, 1, h, color);
-        self.rect(x + w - 1, y, 1, h, color);
+        let step = w / (values.len() - 1) as f32;
+        // (A value that is no number is the foot: the path takes none.)
+        let value = |i: usize| if values[i].is_finite() { values[i].clamp(0.0, 1.0) } else { 0.0 };
+        let at = |i: usize| (x + i as f32 * step, y + h - value(i) * (h - 1.0) - 0.5);
+        let (mut line, mut under) = (PathBuilder::new(), PathBuilder::new());
+        under.move_to(x, y + h);
+        for i in 0..values.len() {
+            let (px, py) = at(i);
+            if i == 0 {
+                line.move_to(px, py);
+            } else {
+                line.line_to(px, py);
+            }
+            under.line_to(px, py);
+        }
+        under.line_to(x + w, y + h);
+        under.close();
+        let to = self.to_pixels();
+        let stop = |at: f32, alpha: u8| GradientStop::new(at, tiny_skia::Color::from_rgba8(color[0], color[1], color[2], alpha));
+        let fade = LinearGradient::new(
+            tiny_skia::Point::from_xy(0.0, y),
+            tiny_skia::Point::from_xy(0.0, y + h),
+            vec![stop(0.0, 84), stop(1.0, 0)],
+            SpreadMode::Pad,
+            Transform::identity(),
+        );
+        if let (Some(under), Some(shader)) = (under.finish(), fade) {
+            let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+            self.pixels.fill_path(&under, &paint, FillRule::Winding, to, None);
+        }
+        if let Some(line) = line.finish() {
+            let stroke = Stroke {
+                width: 1.25,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                ..Stroke::default()
+            };
+            self.pixels.stroke_path(&line, &Self::ink(color, 0xff), &stroke, to, None);
+        }
     }
 
-    /// Draws `text` at `(x, y)` with integer glyph pixel size `px` (`2` => 10x14).
-    /// Returns the ending `x` coordinate.
-    fn text(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
-        let step = (GLYPH.0 + 1) * px;
-        for ch in text.bytes() {
-            let bits = glyph(ch.to_ascii_uppercase());
-            for (row, &mask) in bits.iter().enumerate() {
-                if mask == 0 {
-                    continue;
+    /// Where each character of `text` at `size` begins, in pixels from the
+    /// text's start, and where the text ends.
+    fn pens(&self, size: f32, text: &str) -> (Vec<(f32, char)>, f32) {
+        let mut pens = Vec::with_capacity(text.len());
+        let mut pen = 0.0f32;
+        match face() {
+            Some(face) => {
+                let font = face.font.as_scaled(size * self.scale as f32);
+                let mut before = None;
+                for ch in text.chars() {
+                    let id = font.glyph_id(ch);
+                    if let Some(before) = before {
+                        pen += font.kern(before, id);
+                    }
+                    pens.push((pen, ch));
+                    pen += font.h_advance(id);
+                    before = Some(id);
                 }
-                for col in 0..GLYPH.0 {
-                    if (mask >> (GLYPH.0 - 1 - col)) & 1 != 0 {
-                        self.rect(x + col * px, y + row as u32 * px, px, px, color);
+            }
+            None => {
+                let step = ((GLYPH.0 + 1) * dot(size) * self.scale) as f32;
+                for ch in text.chars() {
+                    pens.push((pen, ch));
+                    pen += step;
+                }
+                // (No gap after the last one.)
+                pen -= if pens.is_empty() { 0.0 } else { (dot(size) * self.scale) as f32 };
+            }
+        }
+        (pens, pen)
+    }
+
+    /// How wide `text` is at `size`.
+    fn wide(&self, size: f32, text: &str) -> f32 {
+        self.pens(size, text).1 / self.scale as f32
+    }
+
+    /// The beginning of `text` that is no wider than `room` at `size`.
+    fn fitting(&self, size: f32, text: &str, room: f32) -> String {
+        let (pens, end) = self.pens(size, text);
+        let room = room * self.scale as f32;
+        if end <= room {
+            return text.to_owned();
+        }
+        // A character fits if the next one begins within the room.
+        let fits = pens.iter().skip(1).take_while(|(pen, _)| *pen <= room).count();
+        pens.iter().take(fits).map(|(_, ch)| ch).collect()
+    }
+
+    /// `text` from `x` on the baseline `base`, at `size`. Returns where it
+    /// ends.
+    fn text(&mut self, x: f32, base: f32, size: f32, color: [u8; 3], text: &str) -> f32 {
+        let scale = self.scale as f32;
+        let (pens, end) = self.pens(size, text);
+        let (left, base) = (x * scale, (base * scale).round() as i32);
+        match face() {
+            Some(face) => {
+                for (pen, ch) in pens {
+                    if let Some(drawn) = face.drawn(ch, size * scale) {
+                        self.cover((left + pen).round() as i32 + drawn.left, base + drawn.top, &drawn, color);
                     }
                 }
             }
-            x += step;
-        }
-        x
-    }
-
-    /// Packs the logical canvas scaled by `scale` into swap-chain bytes.
-    fn pack(&self, scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
-        let bytes = bpp(format).unwrap_or(4);
-        let s = scale as usize;
-        let out_h = self.h * s;
-        let mut out = vec![0u8; pitch * out_h];
-        let mut enc = [0u8; 8];
-        for y in 0..self.h {
-            let top = (y * s) * pitch;
-            for x in 0..self.w {
-                encode(format, self.rgb[y * self.w + x], &mut enc[..bytes]);
-                for i in 0..s {
-                    let at = top + (x * s + i) * bytes;
-                    out[at..at + bytes].copy_from_slice(&enc[..bytes]);
+            None => {
+                let px = (dot(size) * self.scale) as i32;
+                for (pen, ch) in pens {
+                    let bits = glyph(u8::try_from(ch).unwrap_or(b'#').to_ascii_uppercase());
+                    for (row, &mask) in bits.iter().enumerate() {
+                        for col in (0..GLYPH.0).filter(|col| (mask >> (GLYPH.0 - 1 - col)) & 1 != 0) {
+                            let (dx, dy) = ((left + pen).round() as i32 + col as i32 * px, base + (row as i32 - 7) * px);
+                            self.fill(dx, dy, px, px, color);
+                        }
+                    }
                 }
             }
-            for i in 1..s {
-                out.copy_within(top..top + pitch, top + i * pitch);
+        }
+        x + end / scale
+    }
+
+    /// `text` ending at `x`. Returns where it begins.
+    fn text_to(&mut self, x: f32, base: f32, size: f32, color: [u8; 3], text: &str) -> f32 {
+        let from = x - self.wide(size, text);
+        self.text(from, base, size, color, text);
+        from
+    }
+
+    /// Pixels `(x, y, w, h)` made `color`, those of them the picture has.
+    fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 3]) {
+        let (wide, high) = (self.width() as i32, self.height() as i32);
+        let data = self.pixels.data_mut();
+        for y in y.max(0)..(y + h).min(high) {
+            for x in x.max(0)..(x + w).min(wide) {
+                let at = (y * wide + x) as usize * 4;
+                data[at..at + 3].copy_from_slice(&color);
+            }
+        }
+    }
+
+    /// A drawn glyph put over the picture in `color`, its left top pixel at
+    /// `(left, top)`.
+    fn cover(&mut self, left: i32, top: i32, drawn: &Drawn, color: [u8; 3]) {
+        let (wide, high) = (self.width() as i32, self.height() as i32);
+        let data = self.pixels.data_mut();
+        for (row, line) in drawn.cover.chunks_exact(drawn.w).take(drawn.h).enumerate() {
+            let y = top + row as i32;
+            if y < 0 || y >= high {
+                continue;
+            }
+            for (col, &cover) in line.iter().enumerate() {
+                let x = left + col as i32;
+                if cover == 0 || x < 0 || x >= wide {
+                    continue;
+                }
+                let (at, cover) = ((y * wide + x) as usize * 4, u32::from(cover));
+                for (to, &ink) in data[at..at + 3].iter_mut().zip(&color) {
+                    *to = ((u32::from(*to) * (255 - cover) + u32::from(ink) * cover + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+
+    /// The picture as the swap chain's bytes, rows `pitch` apart.
+    fn pack(&self, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
+        let bytes = bpp(format).unwrap_or(4);
+        let wide = self.width();
+        let mut out = vec![0u8; pitch * self.height()];
+        if pitch < wide * bytes {
+            return out;
+        }
+        // (Most of a row is its ground: a pixel like the one before it is
+        // that one's bytes again.)
+        let (mut before, mut word) = ([0u8; 3], [0u8; 8]);
+        encode(format, before, &mut word[..bytes]);
+        for (row, line) in self.pixels.data().chunks_exact(wide * 4).zip(out.chunks_exact_mut(pitch)) {
+            for (pixel, to) in row.chunks_exact(4).zip(line.chunks_exact_mut(bytes)) {
+                if pixel[..3] != before {
+                    before = [pixel[0], pixel[1], pixel[2]];
+                    encode(format, before, &mut word[..bytes]);
+                }
+                to.copy_from_slice(&word[..bytes]);
             }
         }
         out
@@ -613,7 +943,9 @@ fn display_gib(bytes: Option<u64>) -> String {
 
 
 fn trunc(s: &str, max: usize) -> String {
-    if s.len() <= max { s.to_owned() } else { s[..max].to_owned() }
+    // (By characters: a name may hold letters of more than one byte, and a
+    // cut inside one is a fault.)
+    s.chars().take(max).collect()
 }
 
 /// A processor's or card's full model name without the decorations that only
@@ -636,7 +968,7 @@ fn short_name(name: &str) -> String {
 /// `FG3 WAITING` when loaded but not running yet, `FG OFF` otherwise.
 fn fg_label(s: &Snapshot) -> (String, [u8; 3]) {
     match (s.fg_mode, s.fg_loaded, s.fg_out_fps) {
-        (mode @ 1.., _, Some(out)) => (format!("FG{mode}{} {:.0}FPS", if mode >= 4 { " ML" } else { "" }, out.round()), PINK),
+        (mode @ 1.., _, Some(out)) => (format!("FG{mode}{} {:.0}FPS", if mode >= 4 { " ML" } else { "" }, out.round()), CYAN),
         (_, loaded @ 1.., _) => (format!("FG{loaded} WAITING"), MUTED),
         _ => ("FG OFF".to_owned(), MUTED),
     }
@@ -663,74 +995,127 @@ fn upscale_labels(s: &Snapshot) -> (String, String) {
 
 /// Paints the HUD in the style of a compact monitoring overlay (rows of
 /// value + small unit, an FPS row, a frame-time line), on a dark strip.
-fn paint_hud(s: &Snapshot) -> Canvas {
-    let mut c = Canvas::new(BASE_W, BASE_H, BG);
-    // Big value then its small unit; returns the next x.
-    let val = |c: &mut Canvas, x: u32, y: u32, color: [u8; 3], v: &str, unit: &str| -> u32 {
-        let x = c.text(x, y, 2, color, v);
-        c.text(x + 2, y + 7, 1, color, unit) + 4
-    };
-    let (col1, col2, col3, col4) = (8u32, 296u32, 376u32, 476u32);
-
-    // Row 1: CPU name | CPU load | process RAM | frame (ms).
-    c.text(col1, 4, 2, CYAN, &trunc(&short_name(&s.cpu_name), 23));
-    val(&mut c, col2, 4, ORANGE_T, &format!("{:.0}", s.cpu_pct), "%");
-    val(&mut c, col3, 4, ORANGE_T, &format!("{:.1}", s.proc_ram_gb), "GB");
-    val(&mut c, col4, 4, ORANGE_T, &format!("{:.1}", s.frame_ms), "MS");
-
-    // Row 2: system RAM | used / total.
-    c.text(col1, 22, 2, CYAN, &trunc(&s.ram_name, 23));
-    val(&mut c, col2, 22, ORANGE_T, &format!("{:.0}", (s.sys_ram_used_gb / s.sys_ram_total_gb.max(1.0) * 100.0).round()), "%");
-    val(&mut c, col3, 22, ORANGE_T, &format!("{:.1}", s.sys_ram_used_gb), "GB");
-    val(&mut c, col4, 22, ORANGE_T, &format!("{:.1}", s.sys_commit_gb), "CMT");
-
-    // Row 3: GPU name | GPU load | VRAM | shared.
-    c.text(col1, 40, 2, CYAN, &trunc(&short_name(&s.gpu_name), 23));
-    val(&mut c, col2, 40, ORANGE_T, &format!("{}", s.gpu_pct), "%");
-    val(&mut c, col3, 40, ORANGE_T, &display_gib(s.vram_local.map(|v| v.0)), "GB");
-    val(&mut c, col4, 40, ORANGE_T, &display_gib(s.vram_shared), "SH");
-
-    // Row 4: FPS | 1% low | GPU ms | frame time.
-    c.text(col1, 62, 2, PINK, "FPS");
-    let shown_fps = s.fg_out_fps.unwrap_or(s.fps);
-    val(&mut c, 70, 58, WHITE, &format!("{:.0}", shown_fps.round()), "FPS");
-    val(&mut c, col2 + 4, 58, WHITE, &format!("{:.0}", s.low1_fps.round()), "1%");
-    val(&mut c, col3, 58, WHITE, &format!("{:.1}", s.gpu_ms), "GPU");
-    val(&mut c, col4, 58, WHITE, &format!("{:.1}", s.frame_ms), "MS");
-
-    // Row 5: draws and frame generation | resolution | upscaler.
-    let x = val(&mut c, col1, 80, WHITE, &format!("{}", s.draws), "DRAWS");
-    let (fg_text, fg_color) = fg_label(s);
-    c.text(x + 10, 84, 1, fg_color, &fg_text);
-    let (res_text, up_text) = upscale_labels(s);
-    c.text(col2, 84, 1, CYAN, &res_text);
-    c.text(col4, 84, 1, ORANGE_T, &up_text);
-
-    // Row 6: the frame-time label right against its line (newest on the
-    // right, 33 ms at mid-height).
-    let label_w = 9 * (GLYPH.0 + 1);
-    c.text(col1, 104, 1, PINK, "FRAMETIME");
-    let gx = col1 + label_w + 4;
-    let (gy, gh) = (98u32, 18u32);
-    let gw = BASE_W - 8 - gx;
-    // The whole history stretched over the line's width, from the label on.
-    let n = s.history_ms.len();
-    let mut last: Option<u32> = None;
-    for x in 0..gw {
-        let Some(&ms) = (n > 0).then(|| &s.history_ms[(x as usize * n / gw.max(1) as usize).min(n - 1)]) else { break };
-        let frac = (ms / 66.7).clamp(0.0, 1.0);
-        let y = gy + gh - 1 - (frac * (gh - 1) as f32) as u32;
-        let (top, bottom) = last.map_or((y, y), |l| (l.min(y), l.max(y)));
-        c.rect(gx + x, top, 1, bottom - top + 1, WHITE);
-        last = Some(y);
+/// The colour of a bar that stands for memory `percent` full.
+fn fullness(percent: f32) -> [u8; 3] {
+    if percent >= 95.0 {
+        BAD
+    } else if percent >= 85.0 {
+        WARN
+    } else {
+        CYAN
     }
+}
 
-    // Row 7: what most likely holds the frame rate back right now.
+/// The panel's picture at `scale`: the frame rate set apart on the left,
+/// a row each for the processor, the PC's memory and the card beside it
+/// (name, how busy or full, two figures), then the frame times of the last
+/// seconds, the draws and what scales the picture, and what holds the frame
+/// rate back.
+fn paint_hud(s: &Snapshot, scale: u32) -> Option<Canvas> {
+    let mut c = Canvas::new(BASE_W, BASE_H, scale, BG)?;
+    let (left, right) = (8.0f32, BASE_W as f32 - 8.0);
+    // A figure and its unit, ending at `x`.
+    let figure = |c: &mut Canvas, x: f32, base: f32, value: &str, unit: &str| {
+        let from = c.text_to(x, base, SMALL, MUTED, unit);
+        c.text_to(from - 3.0, base, TEXT, WHITE, value);
+    };
+
+    // The frame rate: what is shown (with generated frames, those too).
+    c.round([left, 8.0, 120.0, 62.0], 6.0, CARD, 0xff);
+    let shown_fps = s.fg_out_fps.unwrap_or(s.fps);
+    let x = c.text(left + 10.0, 44.0, BIG, WHITE, &format!("{:.0}", shown_fps.round()));
+    c.text(x + 5.0, 44.0, TEXT, RED, "FPS");
+    let x = c.text(left + 10.0, 61.0, SMALL, MUTED, "1% LOW");
+    c.text(x + 4.0, 61.0, SMALL, WHITE, &format!("{:.0}", s.low1_fps.round()));
+    let from = c.text_to(left + 110.0, 61.0, SMALL, MUTED, "MS");
+    c.text_to(from - 3.0, 61.0, SMALL, WHITE, &format!("{:.1}", s.frame_ms));
+
+    // The three rows: tag, name, bar, percent, two figures.
+    let (tag_x, name_x, bar_x, bar_w, pct_x, a_x) = (138.0f32, 166.0f32, 346.0f32, 66.0f32, 450.0f32, 500.0f32);
+    let row = |c: &mut Canvas, base: f32, tag: &str, name: &str, percent: f32| {
+        c.text(tag_x, base, SMALL, MUTED, tag);
+        // As much of the name as there is room for before the bar.
+        let name = c.fitting(TEXT, &trunc(name, 64), bar_x - 8.0 - name_x);
+        c.text(name_x, base, TEXT, SOFT, name.trim_end());
+        c.text_to(pct_x, base, TEXT, WHITE, &format!("{:.0}%", percent.clamp(0.0, 999.0).round()));
+    };
+    let bar = |c: &mut Canvas, base: f32, percent: f32, color: [u8; 3]| {
+        let (y, h) = (base - 9.0, 8.0);
+        c.round([bar_x, y, bar_w, h], h / 2.0, BAR_BG, 0xff);
+        let full = bar_w * (percent / 100.0).clamp(0.0, 1.0);
+        if full >= 1.0 {
+            c.round([bar_x, y, full.max(h), h], h / 2.0, color, 0xff);
+        }
+    };
+    let ram_pct = (s.sys_ram_used_gb / s.sys_ram_total_gb.max(1.0) * 100.0) as f32;
+    let vram_pct = s.vram_local.filter(|v| v.1 > 0).map_or(0.0, |(used, budget)| used as f32 / budget as f32 * 100.0);
+
+    // The processor: a bar a core where they fit (one thread at its end is
+    // the usual limit here, and the mean hides it), else the mean.
+    row(&mut c, 23.0, "CPU", &short_name(&s.cpu_name), s.cpu_pct);
+    let cores = s.cores_pct.len() as f32;
+    let each = ((bar_w + 1.0) / cores.max(1.0)).floor();
+    if s.cores_pct.len() >= 2 && each >= 2.0 {
+        let (foot, high) = (23.0f32, 11.0f32);
+        for (i, &busy) in s.cores_pct.iter().enumerate() {
+            let x = bar_x + i as f32 * each;
+            c.rect(x, foot - high, each - 1.0, high, BAR_BG);
+            let h = (high * (busy / 100.0).clamp(0.0, 1.0)).round();
+            c.rect(x, foot - h, each - 1.0, h, if busy >= 90.0 { WARN } else { CYAN });
+        }
+    } else {
+        bar(&mut c, 23.0, s.cpu_pct, CYAN);
+    }
+    figure(&mut c, a_x, 23.0, &format!("{:.1}", s.proc_ram_gb), "GB");
+    c.text_to(right, 23.0, SMALL, MUTED, "PROCESS");
+
+    row(&mut c, 43.0, "RAM", &s.ram_name, ram_pct);
+    bar(&mut c, 43.0, ram_pct, fullness(ram_pct));
+    figure(&mut c, a_x, 43.0, &format!("{:.1}", s.sys_ram_used_gb), "GB");
+    figure(&mut c, right, 43.0, &format!("{:.1}", s.sys_commit_gb), "CMT");
+
+    row(&mut c, 63.0, "GPU", &short_name(&s.gpu_name), s.gpu_pct as f32);
+    bar(&mut c, 63.0, s.gpu_pct as f32, CYAN);
+    // (The card's memory is the figure; its colour says how near the
+    // budget it is.)
+    let from = c.text_to(a_x, 63.0, SMALL, MUTED, "GB");
+    let vram = display_gib(s.vram_local.map(|v| v.0));
+    c.text_to(from - 3.0, 63.0, TEXT, if vram_pct >= 85.0 { fullness(vram_pct) } else { WHITE }, &vram);
+    figure(&mut c, right, 63.0, &display_gib(s.vram_shared), "SH");
+
+    // The frame times: the whole history over the width, the newest on the
+    // right, 33 ms at mid-height (and a mark there and at 16.7).
+    let (gy, gh) = (78.0f32, 30.0f32);
+    c.round([left, gy, right - left, gh], 5.0, CARD, 0xff);
+    c.text(left + 8.0, gy + 13.0, SMALL, MUTED, "FRAMETIME");
+    let x = c.text(left + 8.0, gy + 25.0, SMALL, WHITE, &format!("{:.1}", s.gpu_ms));
+    c.text(x + 3.0, gy + 25.0, SMALL, MUTED, "GPU MS");
+    let (px, pw) = (left + 84.0, right - left - 92.0);
+    for mark in [0.25f32, 0.5] {
+        c.rect(px, (gy + 3.0 + (gh - 6.0) * (1.0 - mark)).round(), pw, 1.0 / scale as f32, LINE);
+    }
+    let times: Vec<f32> = s.history_ms.iter().map(|ms| (ms / 66.7).clamp(0.0, 1.0)).collect();
+    c.graph(px, gy + 3.0, pw, gh - 6.0, &times, CYAN);
+
+    // Draws and frame generation | resolution | upscaler.
+    let x = c.text(left + 2.0, 124.0, TEXT, WHITE, &format!("{}", s.draws));
+    let x = c.text(x + 3.0, 124.0, SMALL, MUTED, "DRAWS");
+    let (fg_text, fg_color) = fg_label(s);
+    c.text(x + 14.0, 124.0, SMALL, fg_color, &fg_text);
+    let (res_text, up_text) = upscale_labels(s);
+    let from = c.text_to(right - 2.0, 124.0, SMALL, CYAN, &up_text);
+    c.text_to(from - 10.0, 124.0, SMALL, SOFT, &res_text);
+
+    // What most likely holds the frame rate back right now.
     let (limit, why, color) = bottleneck(s);
-    c.text(col1, 122, 2, PINK, "LIMIT");
-    let x = c.text(col1 + 66, 122, 2, color, limit);
-    c.text(x + 10, 126, 1, MUTED, &why);
-    c
+    let x = c.text(left + 2.0, 142.0, SMALL, MUTED, "LIMIT");
+    let wide = c.wide(SMALL, limit) + 14.0;
+    c.round([x + 7.0, 131.0, wide, 15.0], 7.5, color, 44);
+    c.text(x + 14.0, 142.0, SMALL, color, limit);
+    c.text(x + 7.0 + wide + 8.0, 142.0, SMALL, SOFT, &why);
+
+    c.border(0.0, 0.0, BASE_W as f32, BASE_H as f32, LINE);
+    Some(c)
 }
 
 /// The likely limiter of the current frame rate, a short reason and its
@@ -739,9 +1124,6 @@ fn paint_hud(s: &Snapshot) -> Canvas {
 /// compiles, a saturated GPU, a saturated CPU (all cores or one thread),
 /// and otherwise the frame waits on sync / emulation work.
 fn bottleneck(s: &Snapshot) -> (&'static str, String, [u8; 3]) {
-    const BAD: [u8; 3] = [240, 80, 80];
-    const WARN: [u8; 3] = [245, 190, 60];
-    const OK: [u8; 3] = [110, 220, 120];
     let gib_f = |b: u64| b as f64 / (1u64 << 30) as f64;
     if let Some((used, budget)) = s.vram_local
         && budget > 0
@@ -776,20 +1158,19 @@ fn bottleneck(s: &Snapshot) -> (&'static str, String, [u8; 3]) {
 
 /// Paints the automatic shader-compilation status banner shown while pipelines
 /// are actively being compiled in the background (`crate::pipeline::making() > 0`).
-fn paint_compile_banner(remaining: u64, peak: u64) -> Canvas {
-    let mut c = Canvas::new(BANNER_W, BANNER_H, BG);
-    c.border(0, 0, BANNER_W, BANNER_H, ORANGE);
+fn paint_compile_banner(remaining: u64, peak: u64, scale: u32) -> Option<Canvas> {
+    let mut c = Canvas::new(BANNER_W, BANNER_H, scale, BG)?;
     let title = format!("COMPILING SHADERS: {remaining} LEFT");
-    c.text(14, 8, 2, YELLOW, &trunc(&title, 37));
-    c.text(14, 27, 1, MUTED, "PLEASE WAIT - FPS AND LIGHTING SETTLE ONCE DONE");
-    let (bx, by, bw, bh) = (14u32, 40u32, BANNER_W - 28, 8u32);
-    c.rect(bx, by, bw, bh, BAR_BG);
+    c.text(14.0, 22.0, 20.0, RED, &trunc(&title, 37));
+    c.text(14.0, 36.0, SMALL, MUTED, "PLEASE WAIT - FPS AND LIGHTING SETTLE ONCE DONE");
+    let (bx, by, bw, bh) = (14.0f32, 42.0f32, BANNER_W as f32 - 28.0, 6.0f32);
+    c.round([bx, by, bw, bh], bh / 2.0, BAR_BG, 0xff);
     let total = peak.max(remaining).max(1);
     let done = total.saturating_sub(remaining);
-    let fill = ((done as f64 / total as f64) * bw as f64).round() as u32;
-    let fill = fill.clamp(8, bw);
-    c.rect(bx, by, fill, bh, YELLOW);
-    c
+    let fill = ((done as f64 / total as f64) * f64::from(bw)).round() as f32;
+    c.round([bx, by, fill.clamp(8.0, bw), bh], bh / 2.0, RED, 0xff);
+    c.border(0.0, 0.0, BANNER_W as f32, BANNER_H as f32, RED_DARK);
+    Some(c)
 }
 
 /// Top-center origin for the shader-compilation banner, shifting to bottom-center
@@ -878,7 +1259,14 @@ impl Buffers {
     }
 
     fn write_canvas(&mut self, canvas: &Canvas) {
-        let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
+        let picture = canvas.pack(self.format, self.pitch as usize);
+        // (Painted at this box's size: a picture of another would not fit
+        // the buffer written below.)
+        if (canvas.width(), canvas.height()) != (self.width as usize, self.height as usize)
+            || picture.len() != self.pitch as usize * self.height as usize
+        {
+            return;
+        }
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -1170,8 +1558,10 @@ impl Panel {
                 self.changed = true;
             }
             if let Some(buffers) = &mut self.buffers {
-                if std::mem::take(&mut self.changed) {
-                    buffers.write_canvas(&paint_hud(snap));
+                if std::mem::take(&mut self.changed)
+                    && let Some(picture) = paint_hud(snap, scale)
+                {
+                    buffers.write_canvas(&picture);
                 }
                 let (w, h) = size(scale);
                 let (dst_x, dst_y) = panel_origin(corner(), (width, height), (w, h));
@@ -1188,8 +1578,10 @@ impl Panel {
                 self.compile_changed = true;
             }
             if let Some(banner) = &mut self.banner {
-                if std::mem::take(&mut self.compile_changed) {
-                    banner.write_canvas(&paint_compile_banner(self.compile_making, self.compile_peak));
+                if std::mem::take(&mut self.compile_changed)
+                    && let Some(picture) = paint_compile_banner(self.compile_making, self.compile_peak, scale)
+                {
+                    banner.write_canvas(&picture);
                 }
                 let bsize = (BANNER_W * scale, BANNER_H * scale);
                 let origin = banner_origin((width, height), bsize, scale, hud_box);
@@ -1297,15 +1689,138 @@ mod tests {
     #[test]
     fn a_box_is_painted() {
         let snap = test_snapshot();
-        let canvas = paint_hud(&snap);
         for scale in [1u32, 2] {
+            let canvas = paint_hud(&snap, scale).unwrap();
             let (width, height) = size(scale);
+            assert_eq!((canvas.width(), canvas.height()), (width as usize, height as usize));
             let pitch = (width * 4).next_multiple_of(256) as usize;
-            let packed = canvas.pack(scale, DXGI_FORMAT_R10G10B10A2_UNORM, pitch);
+            let packed = canvas.pack(DXGI_FORMAT_R10G10B10A2_UNORM, pitch);
             assert_eq!(packed.len(), pitch * height as usize);
-            let mut border = [0u8; 4];
-            encode(DXGI_FORMAT_R10G10B10A2_UNORM, BG, &mut border);
-            assert_eq!(&packed[0..4], &border);
+            // Its edge, then its ground; and something is written on it.
+            let mut word = [0u8; 4];
+            encode(DXGI_FORMAT_R10G10B10A2_UNORM, LINE, &mut word);
+            assert_eq!(&packed[0..4], &word);
+            encode(DXGI_FORMAT_R10G10B10A2_UNORM, BG, &mut word);
+            let inside = (2 * scale as usize) * pitch + (3 * scale as usize) * 4;
+            assert_eq!(&packed[inside..inside + 4], &word);
+            let written = canvas.pixels.data().chunks_exact(4).filter(|p| p[..3] == WHITE).count();
+            assert!(written > 200, "{written} pixels of text");
+            // Opaque: the box is copied over the picture, not mixed with it.
+            assert!(canvas.pixels.data().chunks_exact(4).all(|p| p[3] == 0xff));
+        }
+    }
+
+    /// Text ends where it is said to, at both sizes of the box, and what
+    /// is drawn at the edge of the picture stays inside it.
+    #[test]
+    fn text_is_measured_as_it_is_drawn() {
+        for scale in [1u32, 2] {
+            let mut c = Canvas::new(120, 40, scale, BG).unwrap();
+            let wide = c.wide(TEXT, "8903 DRAWS");
+            assert!(wide > 20.0 && wide < 110.0, "{wide}");
+            assert_eq!(c.text(4.0, 20.0, TEXT, WHITE, "8903 DRAWS"), 4.0 + wide);
+            assert_eq!(c.text_to(100.0, 30.0, TEXT, WHITE, "8903 DRAWS"), 100.0 - wide);
+            assert_eq!(c.wide(TEXT, ""), 0.0);
+            // Off every edge: nothing to see, nothing written elsewhere.
+            c.text(-30.0, -5.0, BIG, WHITE, "88");
+            c.text(110.0, 60.0, BIG, WHITE, "88");
+            c.round([-10.0, -10.0, 300.0, 300.0], 400.0, CARD, 0x80);
+            c.graph(0.0, 0.0, 120.0, 40.0, &[f32::NAN, 2.0, -1.0, 0.5], CYAN);
+            c.graph(0.0, 0.0, 120.0, 40.0, &[0.5], CYAN);
+            assert_eq!(c.pixels.data().len(), 120 * 40 * 4 * (scale * scale) as usize);
+        }
+    }
+
+    /// Counters that are no numbers (a division by nothing, a query that
+    /// failed) make a poor picture, never a fault: this runs on the thread
+    /// that presents the title's frames.
+    #[test]
+    fn numbers_that_are_none_are_painted_all_the_same() {
+        let mut s = test_snapshot();
+        (s.fps, s.fg_out_fps, s.low1_fps) = (f64::NAN, Some(f64::INFINITY), f64::NAN);
+        (s.frame_ms, s.gpu_ms, s.proc_ram_gb) = (f64::INFINITY, -1.0, 1e300);
+        (s.cpu_pct, s.cores_pct) = (f32::NAN, vec![f32::NAN, f32::INFINITY, -5.0, 1e30]);
+        (s.sys_ram_used_gb, s.sys_ram_total_gb, s.sys_commit_gb) = (f64::NAN, 0.0, f64::INFINITY);
+        (s.vram_local, s.vram_shared, s.gpu_pct, s.draws) = (Some((u64::MAX, 0)), None, u32::MAX, u64::MAX);
+        s.history_ms = vec![f32::NAN, f32::INFINITY, -3.0, 1e30, 0.0];
+        (s.cpu_name, s.ram_name) = (String::new(), "x".repeat(4000));
+        // (Letters the dots have no picture of, and some a font may lack.)
+        s.gpu_name = format!("{}{}{} card", '\u{e9}', '\u{4e2d}', '\u{1f600}');
+        for scale in [1u32, 2] {
+            let canvas = paint_hud(&s, scale).unwrap();
+            assert!(canvas.pixels.data().chunks_exact(4).all(|p| p[3] == 0xff));
+            let mut many = test_snapshot();
+            many.cores_pct = vec![50.0; 400];
+            assert!(paint_hud(&many, scale).is_some());
+            (many.cores_pct, many.history_ms) = (Vec::new(), Vec::new());
+            assert!(paint_hud(&many, scale).is_some());
+        }
+        assert!(paint_compile_banner(u64::MAX, 0, 2).is_some());
+        assert!(paint_compile_banner(0, 0, 1).is_some());
+    }
+
+    /// A long name is cut where the bar begins, not drawn over it.
+    #[test]
+    fn a_long_name_stops_before_its_bar() {
+        let mut s = test_snapshot();
+        let short = paint_hud(&s, 1).unwrap();
+        s.cpu_name = "AMD RYZEN THREADRIPPER PRO 7995WX 96-CORES WITH A VERY LONG NAME INDEED".into();
+        s.gpu_name = s.cpu_name.clone();
+        s.ram_name = s.cpu_name.clone();
+        let long = paint_hud(&s, 1).unwrap();
+        // From the bars on, the two pictures are the same in the rows of
+        // the names (the card's, which has no bar a core).
+        let (wide, from) = (BASE_W as usize, 348usize);
+        for y in 50..68usize {
+            let row = |c: &Canvas| c.pixels.data()[(y * wide + from) * 4..(y + 1) * wide * 4].to_vec();
+            assert_eq!(row(&short), row(&long), "row {y}");
+        }
+    }
+
+    /// The panel and the banner as pictures, to look at a change of their
+    /// style without the title: `ZIP_PANEL_PICTURES=<folder>` and
+    /// `cargo test -p zip-gpu --lib panel::tests::pictures -- --ignored`.
+    #[test]
+    #[ignore]
+    fn pictures() {
+        let Some(folder) = std::env::var_os("ZIP_PANEL_PICTURES").map(std::path::PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut busy = test_snapshot();
+        busy.history_ms = (0..HISTORY).map(|i| 30.0 + 9.0 * ((i as f32) * 0.35).sin() + if i % 37 == 0 { 45.0 } else { 0.0 }).collect();
+        busy.cores_pct = vec![60.0, 40.0, 92.0, 20.0, 35.0, 71.0, 12.0, 48.0];
+        let mut calm = test_snapshot();
+        (calm.vram_shared, calm.gpu_pct, calm.fg_out_fps, calm.fps) = (Some(0), 61, None, 58.0);
+        calm.history_ms = (0..HISTORY).map(|i| 17.0 + 1.5 * ((i as f32) * 0.2).sin()).collect();
+        for (name, canvas) in [
+            ("panel-busy", paint_hud(&busy, 1)),
+            ("panel-busy-2x", paint_hud(&busy, 2)),
+            ("panel-calm", paint_hud(&calm, 1)),
+            ("banner", paint_compile_banner(120, 400, 1)),
+        ] {
+            let canvas = canvas.unwrap();
+            let file = std::fs::File::create(folder.join(format!("{name}.png"))).unwrap();
+            let (wide, high) = (canvas.width() as u32, canvas.height() as u32);
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), wide, high);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(canvas.pixels.data()).unwrap();
+        }
+        // What a repaint costs the thread that presents, four times a second.
+        for scale in [1u32, 2] {
+            let pitch = (size(scale).0 * 4).next_multiple_of(256) as usize;
+            let (mut painting, mut packing) = (Duration::ZERO, Duration::ZERO);
+            for _ in 0..50 {
+                let began = Instant::now();
+                let canvas = paint_hud(&busy, scale).unwrap();
+                painting += began.elapsed();
+                let began = Instant::now();
+                std::hint::black_box(canvas.pack(DXGI_FORMAT_R10G10B10A2_UNORM, pitch));
+                packing += began.elapsed();
+            }
+            let ms = |d: Duration| d.as_secs_f64() * 1e3 / 50.0;
+            println!("a repaint at {scale}x: {:.2} ms painting, {:.2} ms packing", ms(painting), ms(packing));
         }
     }
 
@@ -1378,9 +1893,9 @@ mod tests {
 
     #[test]
     fn shader_compile_banner_paints_and_avoids_hud_overlap() {
-        let canvas = paint_compile_banner(120, 400);
+        let canvas = paint_compile_banner(120, 400, 1).unwrap();
         let pitch = (BANNER_W * 4).next_multiple_of(256) as usize;
-        let packed = canvas.pack(1, DXGI_FORMAT_R8G8B8A8_UNORM, pitch);
+        let packed = canvas.pack(DXGI_FORMAT_R8G8B8A8_UNORM, pitch);
         assert_eq!(packed.len(), pitch * BANNER_H as usize);
         // On 1080p with top-right HUD (1380..1920), top-center (720..1200) does not overlap.
         assert_eq!(

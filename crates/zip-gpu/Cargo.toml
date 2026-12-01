@@ -24,6 +24,8 @@ blake3.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The stats panel written as a picture (`host::panel`'s ignored test).
+png = "0.18.1"
 
 [features]
 # mimalloc instead of the Windows heap underneath the counting allocator.
@@ -35,7 +37,12 @@ diagnostics = []
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+# The stats panel's picture (`host::panel`), painted on the CPU: shapes with
+# smooth edges (tiny-skia, BSD-3-Clause) and text from a font of the system
+# (ab_glyph, Apache-2.0). Both pure Rust, and the launcher's egui has them.
+ab_glyph = "0.2.32"
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
+windows-sys ={ workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",

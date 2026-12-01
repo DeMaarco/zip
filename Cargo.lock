@@ -4568,10 +4568,13 @@ dependencies = [
 name = "zip-gpu"
 version = "0.1.2"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "blake3",
  "mimalloc",
+ "png",
  "tempfile",
+ "tiny-skia",
  "tracing",
  "windows 0.62.2",
  "windows-sys 0.61.2",
