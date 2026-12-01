@@ -2080,12 +2080,29 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    wide(copy_jobs(snaps));
+    // Pieces small enough for every thread to have some: a submission's
+    // snapshots are under a megabyte most of the time, one piece of
+    // [`WIDE_JOB`] that a single thread copied alone (ReVIctory: 1.4 ms a
+    // frame of the submitting thread). `ZIP_SNAP_PIECES=0`: pieces of
+    // [`WIDE_JOB`], as before.
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let piece = if *SMALL.get_or_init(|| std::env::var_os("ZIP_SNAP_PIECES").is_none_or(|v| v != "0")) {
+        let bytes: usize = snaps.iter().map(|s| s.2).sum();
+        bytes.div_ceil(wide_threads() + 1).next_multiple_of(PIECE).clamp(PIECE, WIDE_JOB)
+    } else {
+        WIDE_JOB
+    };
+    wide(copy_jobs_of(snaps, piece));
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    copy_jobs_of(copies, WIDE_JOB)
+}
+
+/// [`copy_jobs`], pieces of about `piece` bytes.
+fn copy_jobs_of(copies: Vec<(usize, usize, usize)>, piece: usize) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -2104,11 +2121,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (piece - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= piece {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -2254,7 +2271,7 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_of, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2288,11 +2305,18 @@ mod wide_tests {
         // Ranges of the buffer, each to the same offsets of the other.
         let cuts = [0, 1, 1, 4096, 70_000, WIDE_JOB + 3, 2 * WIDE_JOB + 3, 2 * WIDE_JOB + 9, len];
         let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
-        let jobs = copy_jobs(copies);
+        let jobs = copy_jobs(copies.clone());
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
+        // In small pieces too.
+        dst.iter_mut().for_each(|b| *b = 0);
+        let jobs = copy_jobs_of(copies, PIECE);
+        assert!(jobs.len() >= len / PIECE);
+        wide(jobs);
+        assert!(src == dst);
     }
+
 
     /// The pieces found on several threads are the ones a walk piece by
     /// piece finds, for copies that start anywhere in a 64 KiB piece of
