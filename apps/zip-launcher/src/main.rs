@@ -30,7 +30,7 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 13] = [
+const MANAGED_VARS: [&str; 14] = [
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
@@ -44,6 +44,7 @@ const MANAGED_VARS: [&str; 13] = [
     "ZIP_AMBIENT",
     "ZIP_AMBIENT_AIR",
     "ZIP_AMBIENT_REFLECT",
+    "ZIP_DROP_LOG",
 ];
 /// The most the ambient bounds go to in the window (multiples of the light
 /// around; 0: the title's own).
@@ -292,6 +293,9 @@ struct Settings {
     /// `ZIP_AMBIENT_REFLECT`: the most a missed reflection ray brings, as a
     /// multiple of the light around; 0: the title's sky. Only with `ambient`.
     ambient_reflect: f32,
+    /// `ZIP_DROP_LOG=1`: the frame-rate lines also say why draws and
+    /// dispatches were dropped (the ray-tracing builder's, when off, too).
+    drop_log: bool,
     /// Arguments for the title (after `--`), separated by spaces.
     title_args: String,
     /// The `zip.exe` chosen of those found; empty: the first.
@@ -315,6 +319,7 @@ impl Default for Settings {
             ambient: false,
             ambient_air: 0.0,
             ambient_reflect: 0.0,
+            drop_log: false,
             title_args: String::new(),
             zip_exe: String::new(),
         }
@@ -591,6 +596,9 @@ impl Launcher {
             if let Some(reflect) = bound(s.ambient_reflect) {
                 env.push(("ZIP_AMBIENT_REFLECT", reflect));
             }
+        }
+        if s.drop_log {
+            env.push(("ZIP_DROP_LOG", "1".to_owned()));
         }
         env
     }
@@ -916,6 +924,12 @@ impl Launcher {
                         .on_hover_text(
                             "FPS, gráfica de tiempo por fotograma, GPU/VRAM/RAM y CPU por núcleo \
                              en la esquina superior izquierda (ZIP_PANEL=1).",
+                        );
+                    ui.checkbox(&mut s.drop_log, "Registrar por qué se descartan dibujos (ZIP_DROP_LOG=1)")
+                        .on_hover_text(
+                            "Cada 5 s el log añade «dropped N/frame without a host pipeline: <motivo>»: \
+                             pipelines que fallaron, shaders omitidos o las etapas del ray tracing apagado. \
+                             Para diagnosticar; cuesta algo de rendimiento. Activa también «Guardar el log».",
                         );
                 });
                 ui.end_row();
@@ -1298,6 +1312,15 @@ mod tests {
         assert_eq!(bound(2.0).as_deref(), Some("2"));
         assert_eq!(bound(0.0), None);
         assert_eq!(bound(f32::NAN), None);
+    }
+
+    #[test]
+    fn the_drop_log_is_off_unless_asked_for() {
+        let mut l = launcher(Settings::default());
+        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_DROP_LOG"));
+        assert!(MANAGED_VARS.contains(&"ZIP_DROP_LOG"));
+        l.settings.drop_log = true;
+        assert!(l.run_env().contains(&("ZIP_DROP_LOG", "1".to_owned())));
     }
 
     #[test]
