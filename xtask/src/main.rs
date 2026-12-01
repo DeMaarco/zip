@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod agility;
+mod fidelityfx;
 mod policy;
 #[cfg(test)]
 mod switches;
@@ -38,6 +39,19 @@ enum Cmd {
         #[arg(long)]
         target_dir: Option<PathBuf>,
     },
+    /// Put AMD's PC FSR upscaler (`amd_fidelityfx_upscaler_dx12.dll`, FSR
+    /// SDK v2.4.0, signed, hash-checked) in `fidelityfx/`, where `zip` and
+    /// the launcher look for it, if it is missing or another build.
+    Fidelityfx,
+    /// Build `zip` and `zip-launcher` (release) and put
+    /// `zip-launcher.exe` in the project root, where it finds the build;
+    /// first, `fidelityfx` if the upscaler is not there.
+    Build {
+        /// Build `zip` with the diagnostics profile too (`--profile diag
+        /// --features diagnostics`); the launcher offers both.
+        #[arg(long)]
+        diag: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -63,7 +77,49 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| root.join("target"));
             agility::run(&root, &target)
         }
+        Cmd::Fidelityfx => fidelityfx::run(&root).map(drop),
+        Cmd::Build { diag } => build(&root, diag),
     }
+}
+
+/// `cargo xtask build`: the release builds, then the launcher copied to the
+/// root (cargo itself only writes into the target folder).
+fn build(root: &Path, diag: bool) -> Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let run = |args: &[&str]| -> Result<()> {
+        println!("> cargo {}", args.join(" "));
+        let status = Command::new(&cargo)
+            .args(args)
+            .current_dir(root)
+            .status()
+            .context("running cargo")?;
+        anyhow::ensure!(status.success(), "cargo {} failed", args.join(" "));
+        Ok(())
+    };
+    fidelityfx::run(root)?;
+    run(&["build", "--release", "-p", "zip", "-p", "zip-launcher"])?;
+    if diag {
+        run(&["build", "--profile", "diag", "-p", "zip", "--features", "diagnostics"])?;
+    }
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"));
+    let built = target.join("release").join(exe("zip-launcher"));
+    let placed = root.join(exe("zip-launcher"));
+    std::fs::copy(&built, &placed).with_context(|| {
+        format!(
+            "copying {} to {} (is the launcher open? close it and build again)",
+            built.display(),
+            placed.display()
+        )
+    })?;
+    println!("launcher       {}", placed.display());
+    println!("zip            {}", target.join("release").join(exe("zip")).display());
+    Ok(())
+}
+
+fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
 fn workspace_root() -> PathBuf {

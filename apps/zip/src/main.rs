@@ -314,6 +314,17 @@ fn show_config() -> Result<()> {
             .map_or("(none)".into(), |p| p.display().to_string())
     );
     println!("game_dir    : {}", status(&cfg.game_dir));
+    match &cfg.fidelityfx_dir {
+        Some(dir) if dir.join(zip_core::config::FIDELITYFX_DLL).is_file() => {
+            println!("fidelityfx  : {}", dir.display())
+        }
+        Some(dir) => println!(
+            "fidelityfx  : {}  (no {} there: FSR 4K will not start)",
+            dir.display(),
+            zip_core::config::FIDELITYFX_DLL
+        ),
+        None => println!("fidelityfx  : (not set; FSR 4K needs it: `cargo xtask fidelityfx`)"),
+    }
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
     let dll = agility::runtime_dir().map(|d| d.join("D3D12Core.dll"));

@@ -30,10 +30,16 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/zip-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/zip-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "fidelityfx/amd_fidelityfx_upscaler_dx12.dll",
+        "AMD's signed PC FSR upscaler (FSR SDK v2.4.0), which FSR 4K runs on; AMD's license allows redistributing it in binary form (third_party/AMD-FidelityFX-SDK-LICENSE.md). `cargo xtask fidelityfx` fetches and checks it (owner's decision, 2026-12-01)",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
