@@ -30,13 +30,14 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 18] = [
+const MANAGED_VARS: [&str; 19] = [
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
     "ZIP_UPSCALER",
     "ZIP_FFX_SCALE",
     "ZIP_FIDELITYFX_FRAMEGEN",
+    "ZIP_FSR_VERSION",
     "ZIP_FIDELITYFX_DIR",
     "ZIP_LOG_FILE",
     "ZIP_LOG",
@@ -216,6 +217,40 @@ impl Fsr {
     }
 }
 
+/// Which PC upscaler serves the title's FidelityFX (`ZIP_FSR_VERSION`). The
+/// title asks for its FSR 3.1 whatever its menu says; `zip` serves it with
+/// FSR 4.1.2 wherever the card's driver offers it, else with the newest 3.1
+/// it has (`zip_hle`'s `fidelityfx::choose`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum FsrVersion {
+    /// 4.1.2 where offered, else 3.1 (`ZIP_FSR_VERSION` unset).
+    #[default]
+    Auto,
+    /// 3.1 even where 4 is offered (`ZIP_FSR_VERSION=3`): the one every
+    /// D3D12 card has, and no machine learning.
+    Fsr3,
+}
+
+impl FsrVersion {
+    const ALL: [Self; 2] = [Self::Auto, Self::Fsr3];
+
+    /// `ZIP_FSR_VERSION`'s value; `None`: unset.
+    fn value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Fsr3 => Some("3"),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automática (FSR 4.1.2 si la tarjeta lo admite, si no 3.1)",
+            Self::Fsr3 => "FSR 3.1",
+        }
+    }
+}
+
 /// AMD frame generation on the upscaled frames (`ZIP_FIDELITYFX_FRAMEGEN`);
 /// it needs the PC upscaler serving the title's, so an FSR option.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +330,8 @@ struct Settings {
     fsr: Fsr,
     /// FSR 1080p's render scale.
     fsr_mode: FsrMode,
+    /// Which PC upscaler serves the title's, with an FSR option only.
+    fsr_version: FsrVersion,
     /// Frame generation, with an FSR option only.
     frame_gen: FrameGen,
     /// `ZIP_LOG_FILE=<root>\logs\run.log` (crash reports then go to
@@ -338,6 +375,7 @@ impl Default for Settings {
             output: String::new(),
             fsr: Fsr::default(),
             fsr_mode: FsrMode::default(),
+            fsr_version: FsrVersion::default(),
             frame_gen: FrameGen::default(),
             run_log: true,
             log_level: LogLevel::default(),
@@ -622,6 +660,11 @@ impl Launcher {
             Fsr::Off => {}
         }
         if s.fsr != Fsr::Off
+            && let Some(version) = s.fsr_version.value()
+        {
+            env.push(("ZIP_FSR_VERSION", version.to_owned()));
+        }
+        if s.fsr != Fsr::Off
             && let Some(mode) = s.frame_gen.value()
         {
             env.push(("ZIP_FIDELITYFX_FRAMEGEN", mode.to_owned()));
@@ -883,6 +926,30 @@ impl Launcher {
                 })
                 .response
                 .on_disabled_hover_text("Solo con FSR 1080p (los modos 4K llevan su calidad en el nombre).");
+                ui.end_row();
+
+                ui.label("Versión de FSR");
+                ui.add_enabled_ui(s.fsr != Fsr::Off, |ui| {
+                    let shown = if s.fsr == Fsr::Off {
+                        "Necesita FSR (1080p o 4K)"
+                    } else {
+                        s.fsr_version.label()
+                    };
+                    egui::ComboBox::from_id_salt("fsr_version")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for v in FsrVersion::ALL {
+                                ui.selectable_value(&mut s.fsr_version, v, v.label());
+                            }
+                        });
+                })
+                .response
+                .on_hover_text(
+                    "El juego pide su FSR 3.1 diga lo que diga su menú, y zip lo sirve con el FSR 4.1.2 \
+                     del PC si la tarjeta lo admite. FSR 3.1 no usa aprendizaje automático y funciona \
+                     en cualquier tarjeta D3D12; su imagen es distinta de la de FSR 4 (ZIP_FSR_VERSION=3). \
+                     El panel F3 dice cuál se está usando.",
+                );
                 ui.end_row();
 
                 ui.label("Frame Generation");
@@ -1540,6 +1607,41 @@ mod tests {
         let text = toml::to_string_pretty(&s).unwrap();
         assert!(text.contains("frame_gen = \"fsr4\""), "{text}");
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
+    }
+
+    /// FSR 3.1 is asked for only when chosen and with an FSR option; one
+    /// left in the environment is taken out otherwise.
+    #[test]
+    fn the_fsr_version_is_set_only_when_chosen() {
+        let version = |l: &Launcher| {
+            l.run_env()
+                .into_iter()
+                .find(|(name, _)| *name == "ZIP_FSR_VERSION")
+                .map(|(_, v)| v)
+        };
+        let mut l = launcher(Settings {
+            fsr: Fsr::Fsr1080p,
+            ..Settings::default()
+        });
+        assert_eq!(version(&l), None, "4.1.2 where offered, as before");
+        assert!(MANAGED_VARS.contains(&"ZIP_FSR_VERSION"));
+        l.settings.fsr_version = FsrVersion::Fsr3;
+        assert_eq!(version(&l).as_deref(), Some("3"));
+        // The 4K presets load the same upscaler.
+        l.settings.fsr = Fsr::Balanced;
+        assert_eq!(version(&l).as_deref(), Some("3"));
+        // Without FSR no upscaler of the PC is loaded.
+        l.settings.fsr = Fsr::Off;
+        assert_eq!(version(&l), None);
+        // Kept by name, and a file from before it reads as automatic.
+        let s = Settings {
+            fsr_version: FsrVersion::Fsr3,
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(text.contains("fsr_version = \"fsr3\""), "{text}");
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
+        assert_eq!(toml::from_str::<Settings>("fsr = \"1080p\"").unwrap().fsr_version, FsrVersion::Auto);
     }
 
     #[test]

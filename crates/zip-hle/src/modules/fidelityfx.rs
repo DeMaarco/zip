@@ -384,7 +384,8 @@ fn fsr_3_1_patch(name: &str) -> Option<u32> {
 /// 4.1.2 where there is one, otherwise the newest FSR 3.1 (which runs on any
 /// D3D12 card; AMD offers 4 on few). With neither, what was offered is said.
 fn choose(offered: Vec<(u64, String)>) -> Result<(u64, String), String> {
-    // `ZIP_FSR_VERSION=3`: FSR 3.1 even where 4 is offered (launcher's Upscaler row).
+    // `ZIP_FSR_VERSION=3`: FSR 3.1 even where 4 is offered (the launcher's
+    // "Versión de FSR").
     let want_3 = std::env::var("ZIP_FSR_VERSION").is_ok_and(|v| v.trim() == "3");
     // (Which upscalers the driver offers this card: on RX 7000 / RX 6000 FSR 4 comes with 2026 drivers.)
     tracing::info!(offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), want_3, "FidelityFX: upscalers offered for this card");
