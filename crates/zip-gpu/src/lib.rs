@@ -83,6 +83,8 @@ mod popwatch;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
+#[cfg(windows)]
+mod pso_dump;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;

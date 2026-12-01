@@ -239,6 +239,22 @@ pub(crate) extern "system" fn create(
     object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
 }
 
+/// The first word of every root signature [`create`] makes: an object
+/// whose first word is anything else is not one of ours.
+pub(crate) fn functions() -> *const *const () {
+    FUNCTIONS.0.as_ptr()
+}
+
+/// The serialized form a root signature was made from.
+///
+/// # Safety
+/// `this` is a live root signature [`create`] made (its first word is
+/// [`functions`]).
+pub(crate) unsafe fn blob<'a>(this: This) -> &'a [u8] {
+    // SAFETY: the caller's.
+    unsafe { &(*this.cast::<RootSignature>()).blob }
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &ROOT_SIGNATURE_IIDS).then_some(this);
     object::answer(ROOT_SIGNATURE, iid, found, out)
