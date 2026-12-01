@@ -1699,8 +1699,28 @@ fn s_lshl_add_sets_scc_to_the_carry_out() {
     }
 }
 
+/// v_writelane_b32 ignores EXEC (RDNA2 ISA): with EXEC empty the lane
+/// selected still takes the scalar; the others keep their value.
+#[test]
+fn v_writelane_writes_its_lane_outside_exec() {
+    let shader = build_valu_cs(&[
+        vop1(0x001, 0, sgpr(2)), // v0 = s2 (the old value)
+        s_mov_b32(12, 126),      // s12 = exec_lo
+        s_mov_b32(126, 0x80),    // exec_lo = 0
+        vop3(0x361, 0, sgpr(0), sgpr(1), 0)[0],
+        vop3(0x361, 0, sgpr(0), sgpr(1), 0)[1], // v_writelane_b32 v0, s0, s1
+        s_mov_b32(126, 12), // restore exec_lo
+    ]);
+    let cases = [[0x1234, 0, 0x99, 0], [0x1234, 32, 0x99, 0], [0x1234, 1, 0x99, 0]];
+    run_cases(&shader, &cases, |backend, i, inputs, got| {
+        let want = if i < 2 { inputs[0] } else { inputs[2] };
+        assert_eq!(got, want, "{backend}: lane select {}", inputs[1]);
+    });
+}
+
 #[test]
 fn f16_omod_applies_before_clamp() {
+
 
     // VOP3 v_add_f16 (0x132 = 0x100 + VOP2 0x32): v0 = (v1 + v2) * omod [clamp]
     let mul2 = build_valu_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), 0, 0, 0, 1, false));

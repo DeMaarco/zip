@@ -9793,8 +9793,12 @@ impl<'a> Lower<'a> {
                 let lane = self.s.m.bin(c, Bin::And, lane, wm);
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                // The hardware ignores EXEC: the lane is written outside it
+                // too (written here unguarded, every other lane taking its
+                // own old value).
+                self.write_i(inst, r, None)
             }
+
             "v_readfirstlane_b32"
                 if inst
                     .writes
