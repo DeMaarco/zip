@@ -666,7 +666,19 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
+        // Every thread's stack, for what the faulting one waited on (the
+        // title's watchdog crashes on purpose when another thread hangs).
+        // After the report is in the log: a dump that cannot be written
+        // (no memory left to commit) loses nothing of it.
+        // SAFETY: forwarded from the caller: an exception being dispatched
+        // on this thread.
+        if let Some(path) = unsafe { crate::minidump::write("crash", info) } {
+            let l = format!("  dump: {}\n", path.display());
+            eprint!("{l}");
+            append_to_log(&l);
+        }
     }
+
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
         // SAFETY: the caller of `save_on_crash` named readable memory.

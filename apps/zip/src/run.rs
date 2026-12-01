@@ -405,7 +405,18 @@ pub fn run(
         })
         .unwrap_or_else(|| temp.with_file_name("crashes.log"));
     tracing::info!(path = %crash_log.display(), "crash reports (stack, registers, the title's last output) go to");
+    // Our own minidumps: on an unhandled exception, and when no frame
+    // begins for a while (ZIP_DUMP, ZIP_HANG_DUMP). In the title's data
+    // folder, not beside the crash log: a dump holds the title's memory,
+    // and the logs folder is what people zip and send.
+    let dumps = temp.with_file_name("dumps");
+    if zip_core::ensure_outside_repo(&dumps).is_ok() {
+        zip_loader::write_dumps_to(dumps);
+    }
+
     zip_loader::log_crashes_to(crash_log);
+    zip_loader::watch_for_hangs(zip_hle::frames_begun);
+
     zip_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
