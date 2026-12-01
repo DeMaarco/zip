@@ -4866,7 +4866,6 @@ impl<'a> Lower<'a> {
     /// takes what it found. A partial wave (a group that is not whole waves) takes the last
     /// block, which the console's last wave holds. Branch-free, in the entry block, which every
     /// thread runs.
-
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves.or(self.tickets)?;
         if let Some(v) = self.wave_base {
