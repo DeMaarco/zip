@@ -1855,6 +1855,35 @@ pub(crate) fn pressure_levels() -> u32 {
     })
 }
 
+/// The share of the card's budget, in percent, past which no more copies
+/// are made without their largest levels ([`reduced_room`]).
+const REDUCED_CEILING_PERCENT: u64 = 97;
+
+/// Whether copies made without their largest levels ([`pressure_levels`])
+/// may still be made: while the card's memory in use, less what is free in
+/// the blocks of textures already made, is under [`REDUCED_CEILING_PERCENT`]
+/// of the budget the system gives it. They are made when [`room`] says no,
+/// 48 MiB a frame at most, and had no line of their own: on an RX 7700 XT
+/// (budget 10.1 GB, Series S, FSR 1080p, no frame generation) 164,000 of
+/// them took the texture blocks from 4.0 to 6.8 GB and the card to 11.9 GB,
+/// 118 % of its budget, from the second minute to the end, with frames of
+/// 500 to 1,000 ms while the system moved the card's memory into the PC's
+/// (2026-12-01). Past the line a texture waits black, as before them.
+#[cfg(windows)]
+pub(crate) fn reduced_room(memory: Option<[u64; 4]>) -> bool {
+    match memory {
+        Some([budget, used, ..]) => under_reduced_ceiling(budget, used, crate::pool::texture_room()),
+        None => true,
+    }
+}
+
+/// [`reduced_room`] for a budget, the bytes in use and the bytes free in
+/// texture blocks; no budget (0) sets no line.
+#[cfg(any(windows, test))]
+fn under_reduced_ceiling(budget: u64, used: u64, free_in_blocks: u64) -> bool {
+    budget == 0 || used.saturating_sub(free_in_blocks) < budget / 100 * REDUCED_CEILING_PERCENT
+}
+
 /// Whether the card had room for new textures when last asked.
 #[cfg(windows)]
 static LAST_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -5013,5 +5042,21 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(twin_room(0));
         assert!(twin_room(65_535));
         assert!(!twin_room(65_536));
+    }
+
+    #[test]
+    fn reduced_copies_stop_short_of_the_budget() {
+        const MIB: u64 = 1 << 20;
+        let budget = 10_120 * MIB;
+        // The run of 2026-12-01: 11.9 GB in use of 10.1 GB.
+        assert!(!under_reduced_ceiling(budget, 11_925 * MIB, 0));
+        // At the room line (91 %) and up to 97 %: still made.
+        assert!(under_reduced_ceiling(budget, 9_200 * MIB, 0));
+        assert!(under_reduced_ceiling(budget, 9_800 * MIB, 0));
+        assert!(!under_reduced_ceiling(budget, 9_900 * MIB, 0));
+        // What is free in the blocks already made costs the card nothing.
+        assert!(under_reduced_ceiling(budget, 9_900 * MIB, 200 * MIB));
+        // No budget known: no line.
+        assert!(under_reduced_ceiling(0, 11_925 * MIB, 0));
     }
 }

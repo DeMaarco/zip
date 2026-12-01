@@ -3111,6 +3111,10 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        // Whether copies without their largest levels may still be made
+        // while there is no room (below): not past 97 % of the budget.
+        // Asked once a pass; they are 48 MiB a frame at most.
+        let reduced_room = crate::resource::reduced_room(memory);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3400,8 +3404,9 @@ impl State {
                 // a quarter or a sixteenth of the bytes, blurry instead of
                 // black until the card has room (`ZIP_PRESSURE_LEVELS`;
                 // `resource::want_level` gives the levels back). 48 MiB of
-                // such copies a frame at most. (Zip-NVIDIA 873d00c.)
-                let reduced = !has_its_texture && !swaps && {
+                // such copies a frame at most, none past 97 % of the
+                // budget (`resource::reduced_room`). (Zip-NVIDIA 873d00c.)
+                let reduced = !has_its_texture && !swaps && reduced_room && {
                     const TEXTURE_2D_VIEW: u32 = 4;
                     let levels = crate::resource::pressure_levels();
                     match heap.handle(index).and_then(crate::descriptor::view) {
