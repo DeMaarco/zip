@@ -2926,6 +2926,10 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                // Made from its record, as `mirror` makes one: its next asks
+                // take the quick way instead of the slot's lock (left at 0,
+                // a slot made by a flip never did).
+                self.quick_is(f.index, f.key);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -4094,9 +4098,15 @@ impl HostHeap {
         {
             return Some(view);
         }
+        // Not a view of ours, and nothing made there: nothing to do but what
+        // a draw's ask does below, so no lock for the others.
+        if tag != VIEW_TAG && !for_draw && self.made.get(index) == Some(0) {
+            return None;
+        }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
