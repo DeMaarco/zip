@@ -58,10 +58,14 @@ const MANAGED_VARS: [&str; 18] = [
 /// - `ZIP_TEXTURE_STAGE_MS=12`: the texture pass's time a frame, 250 ms
 ///   here (EpicCrash05/victory-amd-6700xt: median frame 5 ms shorter;
 ///   textures streamed in show some half a second later).
-/// - `ZIP_WC_NO_BACK=1`: what shaders write into write-combined title
-///   memory is not copied back to it.
-const FAST_VARS: [(&str, &str); 3] =
-    [("ZIP_INPLACE", "1"), ("ZIP_TEXTURE_STAGE_MS", "12"), ("ZIP_WC_NO_BACK", "1")];
+///
+/// Not `ZIP_WC_NO_BACK=1` (it was one of them): what shaders write into
+/// write-combined title memory stays on the card, while the texture pass
+/// still reads its textures out of title memory and never asks that switch,
+/// so a texture the GPU writes there is uploaded with older bytes. With it,
+/// an RX 7700 XT run had many black textures (2026-12-01); it stays in
+/// [`MANAGED_VARS`], so one left in the environment is taken out.
+const FAST_VARS: [(&str, &str); 2] = [("ZIP_INPLACE", "1"), ("ZIP_TEXTURE_STAGE_MS", "12")];
 /// The most the ambient bounds go to in the window (multiples of the light
 /// around; 0: the title's own).
 const AMBIENT_BOUND_MAX: f32 = 8.0;
@@ -1001,12 +1005,12 @@ impl Launcher {
                         );
                     ui.checkbox(&mut s.fast, "Ajustes de rendimiento experimentales")
                         .on_hover_text(
-                            "Activa tres ajustes que otros forks midieron como más rápidos y que aquí \
-                             están apagados: leer la memoria del juego sin copiarla (ZIP_INPLACE=1), \
+                            "Activa dos ajustes que otros forks midieron como más rápidos y que aquí \
+                             están apagados: leer la memoria del juego sin copiarla (ZIP_INPLACE=1) y \
                              12 ms por fotograma para subir texturas en vez de 250 \
-                             (ZIP_TEXTURE_STAGE_MS=12; las texturas nuevas tardan algo más en verse) y \
-                             no devolver a la CPU lo que la GPU escribe en memoria write-combined \
-                             (ZIP_WC_NO_BACK=1). Pruébalo en una partida aparte y compara el log.",
+                             (ZIP_TEXTURE_STAGE_MS=12; las texturas nuevas tardan algo más en verse). \
+                             Ya no incluye ZIP_WC_NO_BACK, que dejaba texturas en negro. \
+                             Pruébalo en una partida aparte y compara el log.",
                         );
                 });
                 ui.end_row();
@@ -1443,6 +1447,17 @@ mod tests {
         for (name, value) in FAST_VARS {
             assert!(env.contains(&(name, value.to_owned())), "{name}");
         }
+    }
+
+    /// `ZIP_WC_NO_BACK` left textures the GPU writes black: the speed
+    /// switches never set it, and one left in the environment is taken out.
+    #[test]
+    fn the_speed_switches_leave_shader_writes_copied_back() {
+        let mut l = launcher(Settings { fast: true, ..Settings::default() });
+        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_WC_NO_BACK"));
+        assert!(MANAGED_VARS.contains(&"ZIP_WC_NO_BACK"));
+        l.settings.fast = false;
+        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_WC_NO_BACK"));
     }
 
     #[test]
