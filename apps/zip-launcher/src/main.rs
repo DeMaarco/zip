@@ -30,7 +30,7 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 19] = [
+const MANAGED_VARS: [&str; 24] = [
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
@@ -50,7 +50,18 @@ const MANAGED_VARS: [&str; 19] = [
     "ZIP_INPLACE",
     "ZIP_TEXTURE_STAGE_MS",
     "ZIP_WC_NO_BACK",
+    "ZIP_WINDOW_MODE",
+    "ZIP_KBM_PC",
+    "ZIP_MOUSE_SENS",
+    "ZIP_MOUSE_INVERT_Y",
+    "ZIP_FRAME_INTERVAL_MS",
 ];
+/// `zip`'s mouse-look sensitivity when `ZIP_MOUSE_SENS` is unset
+/// (`zip_hle`'s `gameinput::mouse_sens`); the launcher sends it only when
+/// it differs.
+const MOUSE_SENS_DEFAULT: f32 = 2.0;
+/// The most the sensitivity goes to in the window.
+const MOUSE_SENS_MAX: f32 = 10.0;
 /// What "Ajustes de rendimiento experimentales" sets: switches other forks
 /// measured as faster that are off here by default.
 /// - `ZIP_INPLACE=1`: windows of title memory in private memory read in
@@ -315,6 +326,54 @@ impl LogLevel {
     }
 }
 
+/// The frame cap (`ZIP_FRAME_INTERVAL_MS`): our frame clock ticks at that
+/// interval, and `zip run` gives the title the matching rate in place of
+/// its setting's 30 (`zip_loader::frame_rate`, which patches the title's
+/// reads of that setting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum FrameCap {
+    /// The title's own (`ZIP_FRAME_INTERVAL_MS` unset).
+    #[default]
+    Game,
+    Fps30,
+    Fps40,
+    Fps60,
+    /// 0: no wait, and the title's own "no limit".
+    Uncapped,
+}
+
+impl FrameCap {
+    const ALL: [Self; 5] = [Self::Game, Self::Fps30, Self::Fps40, Self::Fps60, Self::Uncapped];
+
+    /// `ZIP_FRAME_INTERVAL_MS`'s value; `None`: unset.
+    fn value(self) -> Option<&'static str> {
+        match self {
+            Self::Game => None,
+            Self::Fps30 => Some("33.333"),
+            Self::Fps40 => Some("25"),
+            Self::Fps60 => Some("16.667"),
+            Self::Uncapped => Some("0"),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Game => "La del juego",
+            Self::Fps30 => "30 fps",
+            Self::Fps40 => "40 fps",
+            Self::Fps60 => "60 fps",
+            Self::Uncapped => "Sin límite",
+        }
+    }
+}
+
+/// `ZIP_MOUSE_SENS`'s value: two decimals at most, `None` for `zip`'s own
+/// default or a value that is not a positive number.
+fn mouse_sens(value: f32) -> Option<String> {
+    bound(value).filter(|text| *text != bound(MOUSE_SENS_DEFAULT).unwrap_or_default())
+}
+
 /// The options, as kept in `zip-launcher.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -359,6 +418,17 @@ struct Settings {
     pso_dump: bool,
     /// [`FAST_VARS`]: the experimental speed switches.
     fast: bool,
+    /// `ZIP_WINDOW_MODE=borderless`: the title's window covers its monitor
+    /// without a frame from the start (F11 / Alt+Enter still switch).
+    borderless: bool,
+    /// `ZIP_KBM_PC=1`: the PC keyboard and mouse layout for the stand-in pad.
+    kbm_pc: bool,
+    /// `ZIP_MOUSE_SENS`, only with `kbm_pc` and when not `zip`'s default.
+    mouse_sens: f32,
+    /// `ZIP_MOUSE_INVERT_Y=1`, only with `kbm_pc`.
+    mouse_invert_y: bool,
+    /// `ZIP_FRAME_INTERVAL_MS`.
+    frame_cap: FrameCap,
     /// Arguments for the title (after `--`), separated by spaces.
     title_args: String,
     /// The `zip.exe` chosen of those found; empty: the first.
@@ -386,6 +456,11 @@ impl Default for Settings {
             drop_log: false,
             pso_dump: false,
             fast: false,
+            borderless: false,
+            kbm_pc: false,
+            mouse_sens: MOUSE_SENS_DEFAULT,
+            mouse_invert_y: false,
+            frame_cap: FrameCap::default(),
             title_args: String::new(),
             zip_exe: String::new(),
         }
@@ -612,6 +687,15 @@ impl Launcher {
                     .into(),
             );
         }
+        if s.frame_cap == FrameCap::Uncapped {
+            warnings.push(
+                "Sin límite de fotogramas cambia las lecturas que hace el juego de su propia tasa \
+                 (ZIP_FRAME_INTERVAL_MS=0: la trata como «sin límite»), y el juego ajusta con ella \
+                 cuánto avanzan algunas cosas por fotograma: la física, las animaciones o los scripts \
+                 pueden ir distintos. Si algo va mal, vuelve a 60 fps o a la del juego."
+                    .into(),
+            );
+        }
         warnings
     }
 
@@ -696,6 +780,21 @@ impl Launcher {
         }
         if s.fast {
             env.extend(FAST_VARS.iter().map(|&(name, value)| (name, value.to_owned())));
+        }
+        if s.borderless {
+            env.push(("ZIP_WINDOW_MODE", "borderless".to_owned()));
+        }
+        if s.kbm_pc {
+            env.push(("ZIP_KBM_PC", "1".to_owned()));
+            if let Some(sens) = mouse_sens(s.mouse_sens) {
+                env.push(("ZIP_MOUSE_SENS", sens));
+            }
+            if s.mouse_invert_y {
+                env.push(("ZIP_MOUSE_INVERT_Y", "1".to_owned()));
+            }
+        }
+        if let Some(ms) = s.frame_cap.value() {
+            env.push(("ZIP_FRAME_INTERVAL_MS", ms.to_owned()));
         }
         env
     }
@@ -1015,6 +1114,54 @@ impl Launcher {
                     .on_disabled_hover_text("Necesita «Luz indirecta: estimarla».");
                     ui.end_row();
                 }
+
+                ui.label("Límite de fotogramas");
+                egui::ComboBox::from_id_salt("frame_cap")
+                    .selected_text(s.frame_cap.label())
+                    .show_ui(ui, |ui| {
+                        for c in FrameCap::ALL {
+                            ui.selectable_value(&mut s.frame_cap, c, c.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "El ritmo al que zip empieza cada fotograma, y la tasa que se le da al juego en \
+                         lugar de la suya (ZIP_FRAME_INTERVAL_MS). «La del juego» no cambia nada.",
+                    );
+                ui.end_row();
+
+                ui.label("Ventana");
+                ui.checkbox(&mut s.borderless, "Sin bordes a pantalla completa (ZIP_WINDOW_MODE=borderless)")
+                    .on_hover_text(
+                        "La ventana del juego cubre su monitor sin marco desde el inicio. F11 o Alt+Enter \
+                         cambian entre ventana y sin bordes en cualquier momento.",
+                    );
+                ui.end_row();
+
+                ui.label("Teclado y ratón");
+                ui.checkbox(&mut s.kbm_pc, "Controles de PC (ZIP_KBM_PC=1)").on_hover_text(
+                    "W/A/S/D mueven, el ratón mira (F2 o ` lo captura; Esc lo suelta), clic izquierdo y \
+                     derecho son los gatillos, Espacio salta, Mayús corre y F sube o baja del vehículo. \
+                     Sin esto el teclado usa la tabla de siempre.",
+                );
+                ui.end_row();
+
+                ui.label("Sensibilidad del ratón");
+                ui.add_enabled_ui(s.kbm_pc, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut s.mouse_sens)
+                                .range(0.1..=MOUSE_SENS_MAX)
+                                .speed(0.05)
+                                .fixed_decimals(2),
+                        )
+                        .on_hover_text("Multiplica el giro de la cámara con el ratón (ZIP_MOUSE_SENS; 2 por defecto).");
+                        ui.checkbox(&mut s.mouse_invert_y, "Invertir eje Y (ZIP_MOUSE_INVERT_Y=1)");
+                    });
+                })
+                .response
+                .on_disabled_hover_text("Necesita «Controles de PC».");
+                ui.end_row();
 
                 ui.label("Funciones sin implementar");
                 egui::ComboBox::from_id_salt("unimplemented")
@@ -1642,6 +1789,84 @@ mod tests {
         assert!(text.contains("fsr_version = \"fsr3\""), "{text}");
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
         assert_eq!(toml::from_str::<Settings>("fsr = \"1080p\"").unwrap().fsr_version, FsrVersion::Auto);
+    }
+
+    /// The value of `name` in the run's variables, if set.
+    fn env_value(l: &Launcher, name: &str) -> Option<String> {
+        l.run_env().into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)
+    }
+
+    #[test]
+    fn the_window_is_borderless_only_when_asked() {
+        let mut l = launcher(Settings::default());
+        assert_eq!(env_value(&l, "ZIP_WINDOW_MODE"), None, "a normal window, as before");
+        assert!(MANAGED_VARS.contains(&"ZIP_WINDOW_MODE"));
+        l.settings.borderless = true;
+        assert_eq!(env_value(&l, "ZIP_WINDOW_MODE").as_deref(), Some("borderless"));
+        let text = toml::to_string_pretty(&l.settings).unwrap();
+        assert!(text.contains("borderless = true"), "{text}");
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), l.settings);
+    }
+
+    /// The mouse's settings go only with the PC layout, and the sensitivity
+    /// only when it is not `zip`'s own default.
+    #[test]
+    fn the_pc_keyboard_and_mouse_send_their_settings_only_when_on() {
+        let mut l = launcher(Settings {
+            mouse_sens: 3.5,
+            mouse_invert_y: true,
+            ..Settings::default()
+        });
+        for name in ["ZIP_KBM_PC", "ZIP_MOUSE_SENS", "ZIP_MOUSE_INVERT_Y"] {
+            assert!(MANAGED_VARS.contains(&name), "{name}");
+            assert_eq!(env_value(&l, name), None, "{name}");
+        }
+        l.settings.kbm_pc = true;
+        assert_eq!(env_value(&l, "ZIP_KBM_PC").as_deref(), Some("1"));
+        assert_eq!(env_value(&l, "ZIP_MOUSE_SENS").as_deref(), Some("3.5"));
+        assert_eq!(env_value(&l, "ZIP_MOUSE_INVERT_Y").as_deref(), Some("1"));
+        l.settings.mouse_sens = MOUSE_SENS_DEFAULT;
+        l.settings.mouse_invert_y = false;
+        assert_eq!(env_value(&l, "ZIP_MOUSE_SENS"), None);
+        assert_eq!(env_value(&l, "ZIP_MOUSE_INVERT_Y"), None);
+        // A file from before them reads as off, at zip's sensitivity.
+        let old: Settings = toml::from_str("game_exe = 'x.exe'").unwrap();
+        assert!(!old.kbm_pc && !old.mouse_invert_y);
+        assert_eq!(old.mouse_sens, MOUSE_SENS_DEFAULT);
+        assert_eq!(mouse_sens(0.0), None);
+        assert_eq!(mouse_sens(f32::NAN), None);
+    }
+
+    /// "La del juego" leaves the variable unset; the others are the
+    /// intervals `zip` takes, and uncapped is warned of.
+    #[test]
+    fn the_frame_cap_sets_the_interval_only_when_chosen() {
+        let mut l = launcher(Settings::default());
+        assert_eq!(env_value(&l, "ZIP_FRAME_INTERVAL_MS"), None, "the title's own, as before");
+        assert!(MANAGED_VARS.contains(&"ZIP_FRAME_INTERVAL_MS"));
+        assert!(l.warnings().is_empty());
+        for (cap, fps) in [(FrameCap::Fps30, 30.0), (FrameCap::Fps40, 40.0), (FrameCap::Fps60, 60.0)] {
+            l.settings.frame_cap = cap;
+            let ms: f64 = env_value(&l, "ZIP_FRAME_INTERVAL_MS").unwrap().parse().unwrap();
+            // (`zip_loader::frame_rate` gives the title `1000 / ms` rounded.)
+            assert_eq!((1000.0 / ms).round(), fps, "{cap:?}");
+            assert!(l.warnings().is_empty(), "{cap:?}");
+        }
+        l.settings.frame_cap = FrameCap::Uncapped;
+        assert_eq!(env_value(&l, "ZIP_FRAME_INTERVAL_MS").as_deref(), Some("0"));
+        assert!(l.warnings().iter().any(|w| w.contains("Sin límite")));
+        let text = toml::to_string_pretty(&l.settings).unwrap();
+        assert!(text.contains("frame_cap = \"uncapped\""), "{text}");
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), l.settings);
+        assert_eq!(toml::from_str::<Settings>("game_exe = 'x.exe'").unwrap().frame_cap, FrameCap::Game);
+    }
+
+    /// With every new option at its default, the run's variables are those
+    /// of before them.
+    #[test]
+    fn the_new_options_change_nothing_by_default() {
+        let l = launcher(Settings { run_log: false, ..Settings::default() });
+        assert_eq!(l.run_env(), [("ZIP_LOG", "info".to_owned()), ("ZIP_PANEL", "1".to_owned())]);
     }
 
     #[test]
