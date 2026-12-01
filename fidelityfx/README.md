@@ -2,7 +2,8 @@
 
 `amd_fidelityfx_upscaler_dx12.dll` is AMD's signed PC build of the FSR
 upscaler (FSR 4.1.2, 3.1.6 and 2.3.4). With `ZIP_FSR_4K` (the launcher's
-"FSR 4K" option), Zip runs the title's upscaler on it, on the host GPU.
+"4K" FSR options) or `ZIP_FSR_PC=1` (its "1080p" option: 1280x720 to
+1920x1080), Zip runs the title's upscaler on it, on the host GPU.
 `zip` and `zip-launcher` use this folder unless `ZIP_FIDELITYFX_DIR` or
 `[paths].fidelityfx_dir` in `zip.toml` names another.
 

@@ -20,20 +20,28 @@ use serde::{Deserialize, Serialize};
 const ROOT_MARKER: &str = ".zip-root";
 /// Where the options are kept, beside the launcher in the project root.
 const SETTINGS_FILE: &str = "zip-launcher.toml";
-/// The PC upscaler `ZIP_FSR_4K` needs, in the FidelityFX folder.
+/// The PC upscaler FSR needs, in the project's `fidelityfx` folder.
 const FIDELITYFX_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 /// The output sizes the title has a display mode for
 /// (`zip_loader::resolution::MODES`).
 const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "3840x2160"];
 /// The variables the launcher sets; the ones it leaves unset are removed,
-/// so that one left in the environment does not change the run.
-const MANAGED_VARS: [&str; 5] = [
+/// so that one left in the environment does not change the run
+/// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
+const MANAGED_VARS: [&str; 8] = [
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
+    "ZIP_FSR_PC",
+    "ZIP_UPSCALER",
+    "ZIP_FFX_SCALE",
     "ZIP_FIDELITYFX_DIR",
     "ZIP_LOG_FILE",
     "ZIP_LOG",
 ];
+/// FSR 1080p: the output size, and the render scale FidelityFX is given
+/// (its Series S constant; on Series X it multiplies by 1.0).
+const FSR_1080P_OUTPUT: &str = "1920x1080";
+const FSR_1080P_SCALE: &str = "0.6666667";
 
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -100,27 +108,47 @@ enum Fsr {
     Quality,
     Balanced,
     Performance,
+    /// The title's own FidelityFX path at 1080p, served by the PC upscaler
+    /// (`ZIP_FSR_PC`), with FidelityFX picked (`ZIP_UPSCALER=7`).
+    #[serde(rename = "1080p")]
+    Fsr1080p,
 }
 
 impl Fsr {
-    const ALL: [Self; 4] = [Self::Off, Self::Quality, Self::Balanced, Self::Performance];
+    const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Fsr1080p,
+        Self::Quality,
+        Self::Balanced,
+        Self::Performance,
+    ];
 
-    /// `ZIP_FSR_4K`'s value; `None` when off.
+    /// `ZIP_FSR_4K`'s value; `None` when off or not a 4K preset.
     fn value(self) -> Option<&'static str> {
         match self {
-            Self::Off => None,
+            Self::Off | Self::Fsr1080p => None,
             Self::Quality => Some("quality"),
             Self::Balanced => Some("balanced"),
             Self::Performance => Some("performance"),
         }
     }
 
+    /// The output it fixes, if any.
+    fn output(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Fsr1080p => Some(FSR_1080P_OUTPUT),
+            Self::Quality | Self::Balanced | Self::Performance => Some("3840x2160"),
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Off => "Desactivado",
-            Self::Quality => "Calidad (2560x1440 a 4K)",
-            Self::Balanced => "Equilibrado (2258x1270 a 4K)",
-            Self::Performance => "Rendimiento (1920x1080 a 4K)",
+            Self::Fsr1080p => "1080p (1280x720 a 1920x1080)",
+            Self::Quality => "4K Calidad (2560x1440 a 4K)",
+            Self::Balanced => "4K Equilibrado (2258x1270 a 4K)",
+            Self::Performance => "4K Rendimiento (1920x1080 a 4K)",
         }
     }
 }
@@ -167,8 +195,6 @@ struct Settings {
     /// `ZIP_OUTPUT`, one of [`MODES`]; empty: the title's own setting.
     output: String,
     fsr: Fsr,
-    /// `ZIP_FIDELITYFX_DIR`: the folder with [`FIDELITYFX_DLL`].
-    fidelityfx_dir: String,
     /// `ZIP_LOG_FILE=<root>\logs\run.log` (crash reports then go to
     /// `logs\run-crashes.log`).
     run_log: bool,
@@ -188,7 +214,6 @@ impl Default for Settings {
             execute: true,
             output: String::new(),
             fsr: Fsr::default(),
-            fidelityfx_dir: String::new(),
             run_log: true,
             log_level: LogLevel::default(),
             title_args: String::new(),
@@ -272,6 +297,15 @@ fn quote(arg: &str) -> String {
     }
 }
 
+/// `zip` with `args`, as one line for `cmd`.
+fn command_line(zip: &Path, args: &[String]) -> String {
+    std::iter::once(display(zip))
+        .chain(args.iter().cloned())
+        .map(|a| quote(&a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 struct Launcher {
     root: PathBuf,
     settings: Settings,
@@ -308,7 +342,7 @@ impl Launcher {
         self.root.join("logs")
     }
 
-    /// The project's FidelityFX folder, which `zip` uses when none is set.
+    /// The project's FidelityFX folder, the one `zip` uses.
     fn project_fidelityfx(&self) -> PathBuf {
         self.root.join("fidelityfx")
     }
@@ -326,19 +360,14 @@ impl Launcher {
             problems.push("El ejecutable del juego no existe.".into());
         }
         if s.fsr != Fsr::Off {
-            if s.console != Console::SeriesX {
-                problems.push("FSR 4K solo funciona en modo Series X.".into());
+            if s.fsr.value().is_some() && s.console != Console::SeriesX {
+                problems.push("FSR 4K solo funciona en modo Series X (en Series S usa FSR 1080p).".into());
             }
-            let dir = s.fidelityfx_dir.trim();
-            if dir.is_empty() {
-                if !self.project_fidelityfx().join(FIDELITYFX_DLL).is_file() {
-                    problems.push(format!(
-                        "FSR 4K necesita {FIDELITYFX_DLL}: ejecuta `cargo xtask fidelityfx` \
-                         (la deja en la carpeta fidelityfx del proyecto) o elige su carpeta."
-                    ));
-                }
-            } else if !Path::new(dir).join(FIDELITYFX_DLL).is_file() {
-                problems.push(format!("La carpeta de FidelityFX no tiene {FIDELITYFX_DLL}."));
+            if !self.project_fidelityfx().join(FIDELITYFX_DLL).is_file() {
+                problems.push(format!(
+                    "FSR necesita {FIDELITYFX_DLL}: ejecuta `cargo xtask fidelityfx` \
+                     (la deja en la carpeta fidelityfx del proyecto)."
+                ));
             }
         }
         problems
@@ -348,10 +377,21 @@ impl Launcher {
     fn warnings(&self) -> Vec<String> {
         let s = &self.settings;
         let mut warnings = Vec::new();
-        if s.console == Console::SeriesS && !s.output.is_empty() && s.output != "1920x1080" {
+        if s.fsr == Fsr::Off
+            && s.console == Console::SeriesS
+            && !s.output.is_empty()
+            && s.output != "1920x1080"
+        {
             warnings.push(
                 "En Series S el juego usa su propio FidelityFX, que solo admite salida 1920x1080: \
                  con otra resolución se cierra al poco (el crash de división por cero del log de VIctory)."
+                    .into(),
+            );
+        }
+        if s.fsr == Fsr::Fsr1080p && s.console == Console::SeriesX {
+            warnings.push(
+                "FSR 1080p en Series X cambia la escala de FidelityFX del juego (ZIP_FFX_SCALE): \
+                 sin probar todavía. En Series S esa escala ya es la del juego."
                     .into(),
             );
         }
@@ -385,14 +425,21 @@ impl Launcher {
     fn run_env(&self) -> Vec<(&'static str, String)> {
         let s = &self.settings;
         let mut env = Vec::new();
-        match s.fsr.value() {
-            Some(preset) => env.push(("ZIP_FSR_4K", preset.to_owned())),
-            // (With FSR the output is 4K and `ZIP_OUTPUT` is not applied.)
-            None if !s.output.is_empty() => env.push(("ZIP_OUTPUT", s.output.clone())),
-            None => {}
-        }
-        if !s.fidelityfx_dir.trim().is_empty() {
-            env.push(("ZIP_FIDELITYFX_DIR", s.fidelityfx_dir.trim().to_owned()));
+        match s.fsr {
+            // (With FSR 4K the output is 4K and `ZIP_OUTPUT` is not applied.)
+            Fsr::Quality | Fsr::Balanced | Fsr::Performance => {
+                env.extend(s.fsr.value().map(|preset| ("ZIP_FSR_4K", preset.to_owned())));
+            }
+            Fsr::Fsr1080p => {
+                env.push(("ZIP_FSR_PC", "1".to_owned()));
+                env.push(("ZIP_UPSCALER", "7".to_owned()));
+                env.push(("ZIP_OUTPUT", FSR_1080P_OUTPUT.to_owned()));
+                if s.console == Console::SeriesX {
+                    env.push(("ZIP_FFX_SCALE", FSR_1080P_SCALE.to_owned()));
+                }
+            }
+            Fsr::Off if !s.output.is_empty() => env.push(("ZIP_OUTPUT", s.output.clone())),
+            Fsr::Off => {}
         }
         if s.run_log {
             env.push((
@@ -430,11 +477,56 @@ impl Launcher {
             self.status = format!("No se pudo crear la carpeta logs: {e}");
             return;
         }
-        let line = std::iter::once(display(&zip))
-            .chain(self.run_args())
-            .map(|a| quote(&a))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let line = command_line(&zip, &self.run_args());
+        let env = self.run_env();
+        self.status = match self.open_console(&line, env) {
+            Ok(()) => format!("Iniciado: {line}"),
+            Err(e) => format!("No se pudo iniciar zip: {e}"),
+        };
+    }
+
+    /// The game's folder, where `zip shaders` looks for its shaders.
+    fn game_dir(&self) -> Option<PathBuf> {
+        Path::new(self.settings.game_exe.trim())
+            .parent()
+            .filter(|dir| dir.is_dir())
+            .map(Path::to_path_buf)
+    }
+
+    /// The preload: `zip shaders <game folder>` (every shader translated into
+    /// the cache), then `zip warm` (the host pipelines earlier runs wrote
+    /// down, made into the driver's cache). Both go on where they stopped,
+    /// so running it again only does what is missing.
+    fn preload_line(&self, zip: &Path, game_dir: &Path) -> String {
+        let shaders = command_line(zip, &["shaders".to_owned(), display(game_dir)]);
+        let warm = command_line(zip, &["warm".to_owned()]);
+        // `&`, not `&&`: the pipelines are made even if some shader fails.
+        format!("{shaders} & {warm}")
+    }
+
+    /// The preload's variables: only the log level; its output stays in its
+    /// console (a log file would take the place of `logs\run.log`, and
+    /// `warm`'s worker processes would all write to it).
+    fn preload_env(&self) -> Vec<(&'static str, String)> {
+        vec![("ZIP_LOG", self.settings.log_level.value().to_owned())]
+    }
+
+    /// Starts the preload in a console of its own, like a run.
+    fn preload(&mut self) {
+        let (Some(zip), Some(game_dir)) = (self.zip_exe().cloned(), self.game_dir()) else {
+            return;
+        };
+        let line = self.preload_line(&zip, &game_dir);
+        let env = self.preload_env();
+        self.status = match self.open_console(&line, env) {
+            Ok(()) => "Precargando shaders y pipelines en otra ventana…".to_owned(),
+            Err(e) => format!("No se pudo iniciar la precarga: {e}"),
+        };
+    }
+
+    /// `line` in a new console that stays open after it, with the managed
+    /// variables set to `env` (the others of them removed).
+    fn open_console(&self, line: &str, env: Vec<(&'static str, String)>) -> std::io::Result<()> {
         let mut command = Command::new("cmd");
         #[cfg(windows)]
         {
@@ -445,11 +537,11 @@ impl Launcher {
                 .creation_flags(CREATE_NEW_CONSOLE);
         }
         command.current_dir(&self.root);
-        self.apply_env(&mut command);
-        self.status = match command.spawn() {
-            Ok(_) => format!("Iniciado: {line}"),
-            Err(e) => format!("No se pudo iniciar zip: {e}"),
-        };
+        for name in MANAGED_VARS {
+            command.env_remove(name);
+        }
+        command.envs(env);
+        command.spawn().map(drop)
     }
 
     /// `zip config`, its output shown in the window.
@@ -539,12 +631,11 @@ impl Launcher {
 
                 ui.label("Resolución de salida");
                 ui.add_enabled_ui(s.fsr == Fsr::Off, |ui| {
-                    let shown = if s.fsr != Fsr::Off {
-                        "3840x2160 (la fija FSR 4K)"
-                    } else if s.output.is_empty() {
-                        "La del juego"
-                    } else {
-                        s.output.as_str()
+                    let fixed = s.fsr.output().map(|o| format!("{o} (la fija FSR)"));
+                    let shown = match &fixed {
+                        Some(fixed) => fixed.as_str(),
+                        None if s.output.is_empty() => "La del juego",
+                        None => s.output.as_str(),
                     };
                     egui::ComboBox::from_id_salt("output")
                         .selected_text(shown.to_owned())
@@ -557,7 +648,7 @@ impl Launcher {
                 });
                 ui.end_row();
 
-                ui.label("FSR 4K (upscaler de PC)");
+                ui.label("FSR (upscaler de PC)");
                 egui::ComboBox::from_id_salt("fsr")
                     .selected_text(s.fsr.label())
                     .show_ui(ui, |ui| {
@@ -565,26 +656,6 @@ impl Launcher {
                             ui.selectable_value(&mut s.fsr, f, f.label());
                         }
                     });
-                ui.end_row();
-
-                ui.label("Carpeta de FidelityFX");
-                ui.horizontal(|ui| {
-                    if ui.button("Examinar…").clicked() {
-                        let mut dialog = rfd::FileDialog::new()
-                            .set_title(format!("Carpeta con {FIDELITYFX_DLL}"));
-                        if Path::new(s.fidelityfx_dir.trim()).is_dir() {
-                            dialog = dialog.set_directory(s.fidelityfx_dir.trim());
-                        }
-                        if let Some(dir) = dialog.pick_folder() {
-                            s.fidelityfx_dir = display(&dir);
-                        }
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut s.fidelityfx_dir)
-                            .hint_text("vacío: la carpeta fidelityfx del proyecto")
-                            .desired_width(f32::INFINITY),
-                    );
-                });
                 ui.end_row();
 
                 ui.label("Funciones sin implementar");
@@ -682,7 +753,7 @@ impl eframe::App for Launcher {
                 }
 
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let start = ui.add_enabled(
                         problems.is_empty(),
                         egui::Button::new(egui::RichText::new("▶ Iniciar").strong())
@@ -690,6 +761,19 @@ impl eframe::App for Launcher {
                     );
                     if start.clicked() {
                         self.start();
+                    }
+                    let can_preload = self.zip_exe().is_some() && self.game_dir().is_some();
+                    let preload = ui
+                        .add_enabled(can_preload, egui::Button::new("⚡ Precargar shaders y pipelines"))
+                        .on_hover_text(
+                            "Traduce todos los shaders del juego a la caché (zip shaders) y crea \
+                             los pipelines que guardaron otras ejecuciones (zip warm), para que \
+                             el juego no se trabe compilándolos. Tarda unos minutos la primera \
+                             vez; después solo hace lo que falte.",
+                        )
+                        .on_disabled_hover_text("Necesita zip.exe y el ejecutable del juego.");
+                    if preload.clicked() {
+                        self.preload();
                     }
                     if ui
                         .add_enabled(self.zip_exe().is_some(), egui::Button::new("Comprobar configuración"))
@@ -822,7 +906,6 @@ mod tests {
     fn fsr_sets_its_preset_and_leaves_the_output_alone() {
         let mut l = launcher(Settings {
             output: "2560x1440".into(),
-            fidelityfx_dir: r"D:\ffx".into(),
             run_log: false,
             ..Settings::default()
         });
@@ -830,7 +913,6 @@ mod tests {
             l.run_env(),
             [
                 ("ZIP_OUTPUT", "2560x1440".to_owned()),
-                ("ZIP_FIDELITYFX_DIR", r"D:\ffx".to_owned()),
                 ("ZIP_LOG", "info".to_owned()),
             ]
         );
@@ -862,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_fidelityfx_folder_is_the_projects() {
+    fn fsr_uses_the_projects_fidelityfx_folder() {
         let root = tempfile_root();
         std::fs::create_dir_all(root.join("fidelityfx")).unwrap();
         std::fs::write(root.join("fidelityfx").join(FIDELITYFX_DLL), b"").unwrap();
@@ -872,7 +954,7 @@ mod tests {
         });
         l.root = root.clone();
         assert!(!l.problems().iter().any(|p| p.contains(FIDELITYFX_DLL)));
-        // (Left unset for zip, which falls back to the same folder.)
+        // (Left unset for zip, which uses the same folder.)
         assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_FIDELITYFX_DIR"));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -893,6 +975,61 @@ mod tests {
         assert_eq!(l.warnings().len(), 1);
         l.settings.output = "1920x1080".into();
         assert!(l.warnings().is_empty());
+    }
+
+    #[test]
+    fn fsr_1080p_serves_the_titles_fidelityfx_at_1080p() {
+        let mut l = launcher(Settings {
+            fsr: Fsr::Fsr1080p,
+            output: "2560x1440".into(),
+            run_log: false,
+            ..Settings::default()
+        });
+        assert_eq!(
+            l.run_env(),
+            [
+                ("ZIP_FSR_PC", "1".to_owned()),
+                ("ZIP_UPSCALER", "7".to_owned()),
+                ("ZIP_OUTPUT", "1920x1080".to_owned()),
+                ("ZIP_FFX_SCALE", "0.6666667".to_owned()),
+                ("ZIP_LOG", "info".to_owned()),
+            ]
+        );
+        // 2/3 of 1080p is 720p, as the title computes it.
+        let scale: f32 = FSR_1080P_SCALE.parse().unwrap();
+        assert_eq!([1920.0f32, 1080.0].map(|v| (v * scale) as u32), [1280, 720]);
+        assert_eq!(l.warnings().len(), 1);
+        // Series S: FidelityFX's own scale is already 2/3; no 4K preset's limit.
+        l.settings.console = Console::SeriesS;
+        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_FFX_SCALE"));
+        assert!(l.warnings().is_empty());
+        assert!(!l.problems().iter().any(|p| p.contains("Series X")));
+        assert!(l.problems().iter().any(|p| p.contains(FIDELITYFX_DLL)));
+    }
+
+    #[test]
+    fn the_1080p_option_is_kept_by_name() {
+        let s = Settings {
+            fsr: Fsr::Fsr1080p,
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(text.contains("fsr = \"1080p\""), "{text}");
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
+    }
+
+    #[test]
+    fn the_preload_translates_the_games_shaders_then_warms_the_pipelines() {
+        let l = launcher(Settings {
+            log_level: LogLevel::Debug,
+            ..Settings::default()
+        });
+        assert_eq!(
+            l.preload_line(Path::new(r"C:\zip\zip.exe"), Path::new(r"D:\my game")),
+            r#"C:\zip\zip.exe shaders "D:\my game" & C:\zip\zip.exe warm"#
+        );
+        // (No log file: it would replace the run's.)
+        assert_eq!(l.preload_env(), [("ZIP_LOG", "debug".to_owned())]);
     }
 
     #[test]
