@@ -1120,19 +1120,27 @@ fn paint_hud(s: &Snapshot, scale: u32) -> Option<Canvas> {
 
 /// The likely limiter of the current frame rate, a short reason and its
 /// colour. A heuristic over the HUD's own counters, checked from the most
-/// to the least decisive: memory spilling stalls everything, then shader
-/// compiles, a saturated GPU, a saturated CPU (all cores or one thread),
-/// and otherwise the frame waits on sync / emulation work.
+/// to the least decisive: the card past the budget the system gives it
+/// stalls everything, then the PC's memory, shader compiles, a saturated
+/// GPU, a saturated CPU (all cores or one thread), and otherwise the frame
+/// waits on sync / emulation work.
+///
+/// A card near or at its budget is not the limit: the texture queue fills
+/// what is free on purpose (`resource::room`, to some 91 % of the budget on
+/// 12 GB cards), so a full card is the usual state, and freeing memory
+/// elsewhere gives it more textures, not a lower figure. This said VRAM from
+/// 95 % on, and so in every frame of play, over a frame the CPU held back
+/// (RX 7700 XT: 10.2 of 10.3 GB, the GPU 60 % busy, the CPU 85 %). Nor is
+/// the card's use of the PC's memory a spill: copies of title memory are
+/// placed there on purpose (some 1.8 GB in that run), beside the upload
+/// buffers; it said "spilled" from 1 GB on.
 fn bottleneck(s: &Snapshot) -> (&'static str, String, [u8; 3]) {
     let gib_f = |b: u64| b as f64 / (1u64 << 30) as f64;
     if let Some((used, budget)) = s.vram_local
         && budget > 0
-        && used as f64 >= budget as f64 * 0.95
+        && used > budget
     {
-        return ("VRAM", format!("{:.1}/{:.1} GB - LOWER TEXTURES OR RESOLUTION", gib_f(used), gib_f(budget)), BAD);
-    }
-    if s.vram_shared.is_some_and(|b| b >= 1 << 30) {
-        return ("VRAM", format!("{:.1} GB SPILLED TO SYSTEM RAM", gib_f(s.vram_shared.unwrap_or(0))), BAD);
+        return ("VRAM", format!("{:.1}/{:.1} GB - OVER THE SYSTEM'S BUDGET", gib_f(used), gib_f(budget)), BAD);
     }
     if s.sys_ram_total_gb > 0.0 && s.sys_ram_used_gb / s.sys_ram_total_gb >= 0.92 {
         return ("RAM", format!("{:.1}/{:.1} GB - CLOSE OTHER APPS", s.sys_ram_used_gb, s.sys_ram_total_gb), BAD);
@@ -1670,9 +1678,23 @@ mod tests {
     #[test]
     fn bottleneck_picks_the_culprit() {
         let mut s = test_snapshot();
-        assert_eq!(bottleneck(&s).0, "VRAM"); // 4 GB spilled to system RAM
-        s.vram_shared = Some(0);
+        // 4 GB of the PC's memory in use by the card, 11 of 13 GB on it:
+        // neither is the limit.
         assert_eq!(bottleneck(&s).0, "GPU");
+        // At its budget, as the texture queue keeps it: still not.
+        s.vram_local = Some((13 << 30, 13 << 30));
+        assert_eq!(bottleneck(&s).0, "GPU");
+        // Past it: the system moves the card's memory into the PC's.
+        s.vram_local = Some(((13 << 30) + (1 << 29), 13 << 30));
+        assert_eq!(bottleneck(&s).0, "VRAM");
+        assert!(bottleneck(&s).1.contains("13.5/13.0 GB"), "{}", bottleneck(&s).1);
+        s.vram_local = Some((11 << 30, 13 << 30));
+        // The frame of the 2026-12-01 screenshot: the CPU, not the card.
+        let mut cpu = test_snapshot();
+        (cpu.vram_local, cpu.vram_shared) = (Some((10_445 << 20, 10_547 << 20)), Some(3_789 << 20));
+        (cpu.gpu_pct, cpu.cpu_pct, cpu.cores_pct, cpu.sys_ram_used_gb, cpu.sys_ram_total_gb) =
+            (60, 85.0, vec![80.0; 12], 24.7, 31.1);
+        assert_eq!(bottleneck(&cpu).0, "CPU");
         s.compiling = 12;
         assert_eq!(bottleneck(&s).0, "SHADERS");
         s.compiling = 0;
@@ -1682,7 +1704,7 @@ mod tests {
         assert_eq!(bottleneck(&s).0, "SUBMIT");
         s.submit_ms = 2.0;
         assert_eq!(bottleneck(&s).0, "SYNC");
-        s.vram_local = Some((13 << 30, 13 << 30));
+        s.vram_local = Some((14 << 30, 13 << 30));
         assert_eq!(bottleneck(&s).0, "VRAM");
     }
 
