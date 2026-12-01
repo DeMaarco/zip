@@ -1787,9 +1787,89 @@ impl View {
 /// texture: making those host slots would make every host copy at once.
 /// They are made when the texture is: translated shaders index the heap
 /// directly, so a slot is not always made again by the draw that reads it.
+/// (Each slot with the frame it was last written in.)
 #[cfg(windows)]
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<(u64, u64)>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether a texture whose view the title writes into a slot again, in a
+/// later frame, while the texture still has no host copy is given its host
+/// copy then (`ZIP_WAITING_AGAIN`, on; `0`: only once more than
+/// [`wait_for`]'s many slots wait, as before).
+///
+/// The title writes its draws' tables into slots it uses again two frames
+/// later; a texture its shaders pick from the heap by index is never made by
+/// a draw reading it through a table, and the texture pass that would make
+/// it finds the slot written with another view by then. In ReVIctory's
+/// play-20261127-210430 two slots of a car lamp's glass, written with a view
+/// of a texture without a host copy every other frame and with a null view
+/// between, waited 150 times in 300 frames each: the glass showed the
+/// stand-in every other frame and nothing in the others, never its texture;
+/// with this on, objects stopped popping in and out. A texture written into
+/// a slot once more in a later frame is one the title draws with: made then.
+/// Textures whose views are written once when they are made (most of them)
+/// stay as they were.
+#[cfg(windows)]
+fn waiting_again() -> bool {
+    crate::toggled!("ZIP_WAITING_AGAIN")
+}
+
+/// Whether [`waiting_again`] also makes a texture the host renders to or
+/// writes (target, depth, unordered access) for a slot that only reads it
+/// (`ZIP_WAITING_AGAIN_TARGETS=1`; off), or one a slot writes, an unordered
+/// access view (`ZIP_WAITING_AGAIN_WRITES=1`; off).
+///
+/// Such a copy is never filled from title memory and never let go by the
+/// sweep: made before anything on the host wrote it, it holds nothing a
+/// shader could read and stays on the card until the title releases the
+/// texture. The title rewrites its draws' tables every frame with views of
+/// targets no pass of the host has rendered yet: with all of them made,
+/// ReVIctory held 1,170 such copies of 4,297 MB against 734 of 2,618 MB
+/// without, and with those a slot could write made 856 copies of 2,593 MB
+/// (the card at 93-94 % of its budget). A target is made, and its waiting
+/// slots with it (`make_waiting`), by the first recorded command that
+/// renders, clears, copies into it or reads it through a table.
+#[cfg(windows)]
+fn waiting_again_targets(writes: bool) -> bool {
+    static TARGETS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static WRITES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TARGETS.get_or_init(|| crate::switch::on("ZIP_WAITING_AGAIN_TARGETS"))
+        || writes && *WRITES.get_or_init(|| crate::switch::on("ZIP_WAITING_AGAIN_WRITES"))
+}
+
+/// Whether a texture whose view was written into a slot again in a later
+/// frame is given its host copy now: one the title fills, or a target with
+/// `targets` ([`waiting_again_targets`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn made_again(title_fills: bool, targets: bool) -> bool {
+    title_fills || targets
+}
+
+/// Slot `handle` was written with a view of a texture whose waiting slots
+/// are `slots` (each with the frame it was last written in), in `frame`:
+/// whether it was written in an earlier frame already ([`waiting_again`]).
+/// (Another slot written earlier does not count: a texture's views written
+/// once when it is made, and copied into a table of the title's later, are
+/// no sign of a draw.)
+#[cfg_attr(not(windows), allow(dead_code))]
+fn note_waiting(slots: &mut Vec<(u64, u64)>, handle: u64, frame: u64) -> bool {
+    match slots.iter_mut().find(|(h, _)| *h == handle) {
+        Some((_, at)) => {
+            let again = *at < frame;
+            *at = frame;
+            again
+        }
+        None => {
+            slots.push((handle, frame));
+            false
+        }
+    }
+}
+
+/// Since the start: textures given their host copy as their view was written
+/// into a slot again ([`waiting_again`]), and the microseconds it took.
+#[cfg(windows)]
+pub(crate) static MADE_AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
@@ -1809,23 +1889,42 @@ pub(crate) fn texture_made(resource: usize) {
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
-/// which has no host copy: it waits for one.
+/// which has no host copy: it waits for one. `writes`: the view is an
+/// unordered access view.
 #[cfg(windows)]
-fn wait_for(resource: usize, handle: u64) {
+fn wait_for(resource: usize, handle: u64, writes: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
-    let many = {
+    let frame = crate::frame::current();
+    let (many, again) = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         let slots = waiting.entry(resource).or_default();
-        if !slots.contains(&handle) {
-            slots.push(handle);
-        }
-        slots.len() > MOST
+        let again = note_waiting(slots, handle, frame);
+        (slots.len() > MOST, again && waiting_again())
     };
+    // Written again: only a texture whose copy holds something (`made_again`).
+    // (Many slots make any texture, as before.)
+    let again = again
+        && !many
+        && made_again(crate::resource::title_fills(resource as This), waiting_again_targets(writes));
     if many {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
+    } else if again {
+        let began = std::time::Instant::now();
+        let made = crate::resource::host_copy(resource as This).is_some();
+        let n = MADE_AGAIN[0].fetch_add(u64::from(made), Relaxed) + u64::from(made);
+        MADE_AGAIN[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        if made && (n <= 8 || n.is_power_of_two()) {
+            tracing::info!(
+                resource = format_args!("{resource:#x}"),
+                made = n,
+                us = MADE_AGAIN[1].load(Relaxed),
+                "a texture whose view was written into a slot again while it had no host copy is made (ZIP_WAITING_AGAIN): textures so far, microseconds in all"
+            );
+        }
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
@@ -1847,7 +1946,7 @@ pub(crate) fn make_waiting() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+        for (handle, _) in handles.into_iter().flatten() {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
@@ -2365,6 +2464,30 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// A waiting texture's slot written again in a later frame is a draw's
+    /// (made); written twice in one frame, or another slot written, is not.
+    #[test]
+    fn a_slot_written_again_in_a_later_frame_with_a_waiting_texture_is_told() {
+        let mut slots = Vec::new();
+        assert!(!note_waiting(&mut slots, 0x100, 10));
+        assert!(!note_waiting(&mut slots, 0x100, 10));
+        assert!(!note_waiting(&mut slots, 0x200, 11));
+        assert!(note_waiting(&mut slots, 0x100, 12));
+        assert!(!note_waiting(&mut slots, 0x100, 12));
+        assert!(note_waiting(&mut slots, 0x200, 13));
+        assert_eq!(slots, vec![(0x100, 12), (0x200, 13)]);
+    }
+
+    /// Written again, a texture the title fills is made; a target waits for
+    /// the command that renders it, unless the switches say otherwise.
+    #[test]
+    fn only_textures_whose_copy_holds_something_are_made_when_written_again() {
+        assert!(made_again(true, false));
+        assert!(!made_again(false, false));
+        assert!(made_again(false, true));
+    }
+
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.

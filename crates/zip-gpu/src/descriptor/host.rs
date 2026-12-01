@@ -4033,7 +4033,8 @@ impl HostHeap {
             // here when a draw reads the slot through a table.
             let waiting = if for_draw { None } else { view.waiting_texture() };
             if let Some(texture) = waiting {
-                super::wait_for(texture, handle);
+                super::wait_for(texture, handle, matches!(view, View::Unordered(..)));
+
             }
             let later = !for_draw && (view.defer_until_use() || waiting.is_some());
             // Another view of the placed texture the slot shows already (a
