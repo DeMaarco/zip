@@ -24,6 +24,16 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
+/// The same table as [`SLOT_STRIDES`], bound for a shader that only looks
+/// up the format kind of typed buffer views its descriptor tables
+/// (`RootType::Table`) hold, for their 16-bit accesses (`_d16`): the
+/// title's face network (`compute_graph_ops`, lip-sync and wrapped
+/// submeshes) keeps its halves in `R16G16B16A16_UINT` and `R16_UINT` views
+/// it binds through tables, and taken as floats its output was noise
+/// (faces without their mesh: eyes and teeth only). Kept apart from
+/// [`SLOT_STRIDES`] so that binding it does not make the buffer views of the
+/// whole heap ready. (From VIctory-NVIDIA, `SLOT_TABLE_STRIDES`.)
+pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

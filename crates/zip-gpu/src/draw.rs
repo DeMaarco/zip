@@ -2486,6 +2486,28 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == zip_shader::emit::SLOT_TABLE_STRIDES {
+                        // Ours: the format kinds of the typed views the
+                        // shader's tables hold, which bring their buffers
+                        // as any table does (no sweep of the whole heap).
+                        match self.heap_strides(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => {
+                                if !self.root_val_hit(compute, param, 2, gpu) {
+                                    unsafe {
+                                        if compute {
+                                            l.SetComputeRootShaderResourceView(param, gpu);
+                                        } else {
+                                            l.SetGraphicsRootShaderResourceView(param, gpu);
+                                        }
+                                    }
+                                }
+                            }
+                            None => once!("a shader reads its tables' view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2774,6 +2796,30 @@ impl State {
             }
         }
         true
+    }
+
+    /// The GPU address of the bound view heap's table of strides and
+    /// format kinds (`SLOT_TABLE_STRIDES`), without making the heap's
+    /// buffer views ready as [`Self::heap_buffers`] does: the shader only
+    /// looks up the kinds of views its own tables hold. (From VIctory-NVIDIA.)
+    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.strides_gpu()?;
+        // The list may outlive the title's heap object, which owns the
+        // table. (Tagged `| 2`: not `heap_buffers`'s `| 1`, nor an aligned
+        // title resource's.)
+        if list.first_use(gpu as usize | 2)
+            && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
     }
 
     /// For a shader that picks buffers from the view heap by an index it

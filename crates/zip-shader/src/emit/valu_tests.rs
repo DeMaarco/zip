@@ -2322,3 +2322,126 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         }
     }
 }
+
+/// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`. (From VIctory-NVIDIA.)
+const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+    [
+        0x38 << 26 | (op as u32) << 18 | 1 << 13,
+        0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+/// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], byte_offset`
+/// (soffset null). (From VIctory-NVIDIA.)
+const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        (125 << 25) | (byte_offset & 0x1F_FFFF),
+    ]
+}
+
+/// The root SRVs of a compute shader whose descriptors live in a
+/// `RootType::Table` at `s4`, as the title's face network
+/// (`compute_graph_ops`) has them; its DXIL validated where the validator
+/// is. (After VIctory-NVIDIA's `build_table_typed_cs`.)
+fn table_typed_cs_root_srvs(body: &[u32], used: Vec<UsedResource>) -> Vec<u8> {
+    let mut words = vec![s_mov_b32(5, 0x80)]; // s5 = 0
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+            threads: [4, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = lowered.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    lowered.root_srvs
+}
+
+/// A typed table view, `k`th of the table (eight dwords each).
+fn table_view(kind: ResourceType, k: u32) -> UsedResource {
+    UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: k * 8,
+        lower_bound: k,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 0,
+    }
+}
+
+#[test]
+fn table_typed_d16_accesses_look_up_the_view_kind() {
+    // The face network's 16-bit typed loads and stores through views its
+    // table holds: whether a view is UINT/SINT (bits pass) or not (f16)
+    // comes from the host's table of view kinds, bound as
+    // `SLOT_TABLE_STRIDES`, not `SLOT_STRIDES` (whose binding makes the
+    // whole heap's buffers ready).
+    let mut body = Vec::new();
+    body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+    body.extend_from_slice(&s_load_dwordx4_off(12, 4, 32));
+    // buffer_load_format_d16_xyzw v[2:3], v0, s[8:11], 0 idxen
+    body.extend_from_slice(&mubuf_idxen(0x83, 2, 0, 8));
+    // buffer_store_format_d16_xyzw v[2:3], v0, s[12:15], 0 idxen
+    body.extend_from_slice(&mubuf_idxen(0x87, 2, 0, 12));
+    let used = (0..2).map(|k| table_view(ResourceType::Uav, k)).collect();
+    let srvs = table_typed_cs_root_srvs(&body, used);
+    assert!(srvs.contains(&super::SLOT_TABLE_STRIDES), "{srvs:?}");
+    assert!(!srvs.contains(&super::SLOT_STRIDES), "{srvs:?}");
+}
+
+#[test]
+fn table_typed_loads_of_32_bits_keep_their_translation() {
+    // Other typed accesses through tables do not look the kind up: their
+    // translation, and the pipelines cached from it, stay as they were.
+    let mut body = Vec::new();
+    body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+    body.extend_from_slice(&s_load_dwordx4_off(12, 4, 32));
+    // buffer_load_format_x v2, v0, s[8:11], 0 idxen
+    body.extend_from_slice(&mubuf_idxen(0x00, 2, 0, 8));
+    // v4 = v0 << 2; buffer_store_dword v2, v4, s[12:15], 0 offen
+    body.push(0x3408_0082);
+    body.extend_from_slice(&[
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | (12u32 >> 2) << 16 | (2u32 << 8) | 4u32,
+    ]);
+    let used = vec![table_view(ResourceType::Srv, 0), table_view(ResourceType::Uav, 1)];
+    let srvs = table_typed_cs_root_srvs(&body, used);
+    assert!(!srvs.contains(&super::SLOT_TABLE_STRIDES), "{srvs:?}");
+}
