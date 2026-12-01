@@ -1289,8 +1289,26 @@ pub(crate) fn held_only() -> bool {
     })
 }
 
+/// Whether title texture `this` has a host copy now that holds the levels a
+/// view from level `first` shows: making its slot takes none of the card's
+/// memory (as [`want_level`] judges it: no copy with more levels is due).
+/// Not a use of the texture.
+#[cfg(windows)]
+pub(crate) fn copy_covers(this: This, first: u32) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return false;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().is_some_and(|(host, _)| !held_only() || host.base == 0 || host.base <= base_level(&r.desc, first))
+}
+
 /// The first level a placed texture's view shows: of views of one 2D
 /// texture (the others show whole textures). After zip-amd 4436f8f1.
+
 pub(crate) fn first_mip(view: &[u32]) -> u32 {
     const TEXTURE_2D_VIEW: u32 = 4;
     match *view {

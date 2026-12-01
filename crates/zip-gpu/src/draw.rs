@@ -1201,6 +1201,23 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("ZIP_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
+/// Whether, while the card has no room, a slot written with a view of a
+/// texture whose host copy exists and holds what the view shows is made,
+/// and a slot that holds a buffer's view by now leaves the pass as it does
+/// with room (`ZIP_FULL_KNOWN_COPY`, on; `0`: both held back as slots that
+/// need a new copy, as before). Held back, the first stayed null (black)
+/// for as long as the card had no room although its texture was on the
+/// card already; the second was counted as a texture the card had no room
+/// for, and a pass ended after 1,024 of them (ReVIctory: 65,424 of 66,878
+/// such refusals in one run were buffer views).
+pub(crate) fn full_known_copy() -> bool {
+    crate::toggled!("ZIP_FULL_KNOWN_COPY")
+}
+
+/// Slots made while the card had no room because their texture's host copy
+/// was there already ([`full_known_copy`]), since the start.
+pub(crate) static HEAP_TEXTURES_FULL_KNOWN: AtomicU64 = AtomicU64::new(0);
+
 /// Whether, with the card full, a texture whose slot shows another one no
 /// smaller is made anyway, to take its place
 /// (`crate::descriptor::host::HostHeap::texture_slot_swaps`;
@@ -3382,9 +3399,41 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `ZIP_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            // (Nor a slot that holds no texture any more: the title writes
+            // its draws' tables by copying records, which are looked at only
+            // some frames later, so a slot here may hold a buffer's view by
+            // now. With room it leaves the queue below; without, it was held
+            // back and counted as a texture the card had no room for.
+            // `ZIP_FULL_KNOWN_COPY=0`: as before.)
+            let holds_texture = !full_known_copy()
+                || heap
+                    .handle(index)
+                    .and_then(crate::descriptor::view)
+                    .is_none_or(|view| crate::descriptor::host::is_texture_view(&view));
+            if !room && holds_texture {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                // Nor one whose new view is of a texture with a host copy
+                // that holds what it shows (another slot's, or one the slot
+                // showed by another view): making the slot takes none of the
+                // card's memory either (`ZIP_FULL_KNOWN_COPY=0`: held back as
+                // a new one).
+                let has_its_texture = has_its_texture
+                    || (full_known_copy()
+                        && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| match view {
+                            View::Placed(false, resource, desc) if resource[0] != 1 => {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::placed_known(address, &resource).is_some_and(|texture| {
+                                    crate::resource::copy_covers(texture, crate::resource::first_mip(&desc))
+                                })
+                            }
+                            _ => false,
+                        })
+                        && {
+                            HEAP_TEXTURES_FULL_KNOWN.fetch_add(1, Ordering::Relaxed);
+                            true
+                        });
+
                 // Or takes the place of what the slot shows, no bigger
                 // (`HostHeap::texture_slot_swaps`), 32 MiB a frame at most.
                 let swaps = !has_its_texture && swap_when_full() && {
