@@ -30,7 +30,7 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 15] = [
+const MANAGED_VARS: [&str; 18] = [
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
@@ -46,7 +46,22 @@ const MANAGED_VARS: [&str; 15] = [
     "ZIP_AMBIENT_REFLECT",
     "ZIP_DROP_LOG",
     "ZIP_DUMP_PSO",
+    "ZIP_INPLACE",
+    "ZIP_TEXTURE_STAGE_MS",
+    "ZIP_WC_NO_BACK",
 ];
+/// What "Ajustes de rendimiento experimentales" sets: switches other forks
+/// measured as faster that are off here by default.
+/// - `ZIP_INPLACE=1`: windows of title memory in private memory read in
+///   place, not copied (Solarpancake/VIctory-7700XT, RX 7700 XT: the CPU's
+///   34.6 to 26.3 ms a frame).
+/// - `ZIP_TEXTURE_STAGE_MS=12`: the texture pass's time a frame, 250 ms
+///   here (EpicCrash05/victory-amd-6700xt: median frame 5 ms shorter;
+///   textures streamed in show some half a second later).
+/// - `ZIP_WC_NO_BACK=1`: what shaders write into write-combined title
+///   memory is not copied back to it.
+const FAST_VARS: [(&str, &str); 3] =
+    [("ZIP_INPLACE", "1"), ("ZIP_TEXTURE_STAGE_MS", "12"), ("ZIP_WC_NO_BACK", "1")];
 /// The most the ambient bounds go to in the window (multiples of the light
 /// around; 0: the title's own).
 const AMBIENT_BOUND_MAX: f32 = 8.0;
@@ -300,6 +315,8 @@ struct Settings {
     /// `ZIP_DUMP_PSO=<root>\cache\pso-dump`: each distinct description the
     /// title hands device methods 0x1c8 and 0x218 saved as a file.
     pso_dump: bool,
+    /// [`FAST_VARS`]: the experimental speed switches.
+    fast: bool,
     /// Arguments for the title (after `--`), separated by spaces.
     title_args: String,
     /// The `zip.exe` chosen of those found; empty: the first.
@@ -325,6 +342,7 @@ impl Default for Settings {
             ambient_reflect: 0.0,
             drop_log: false,
             pso_dump: false,
+            fast: false,
             title_args: String::new(),
             zip_exe: String::new(),
         }
@@ -613,6 +631,9 @@ impl Launcher {
         }
         if s.pso_dump {
             env.push(("ZIP_DUMP_PSO", display(&self.pso_dump_dir())));
+        }
+        if s.fast {
+            env.extend(FAST_VARS.iter().map(|&(name, value)| (name, value.to_owned())));
         }
         env
     }
@@ -951,6 +972,15 @@ impl Launcher {
                              métodos 0x1c8 y 0x218 (pipelines que hoy se quedan sin crear), para estudiar \
                              su formato. Hasta 4096 archivos por método, de unos KB cada uno. Son datos \
                              del juego: no los subas al repositorio.",
+                        );
+                    ui.checkbox(&mut s.fast, "Ajustes de rendimiento experimentales")
+                        .on_hover_text(
+                            "Activa tres ajustes que otros forks midieron como más rápidos y que aquí \
+                             están apagados: leer la memoria del juego sin copiarla (ZIP_INPLACE=1), \
+                             12 ms por fotograma para subir texturas en vez de 250 \
+                             (ZIP_TEXTURE_STAGE_MS=12; las texturas nuevas tardan algo más en verse) y \
+                             no devolver a la CPU lo que la GPU escribe en memoria write-combined \
+                             (ZIP_WC_NO_BACK=1). Pruébalo en una partida aparte y compara el log.",
                         );
                 });
                 ui.end_row();
@@ -1342,6 +1372,20 @@ mod tests {
         assert!(MANAGED_VARS.contains(&"ZIP_DROP_LOG"));
         l.settings.drop_log = true;
         assert!(l.run_env().contains(&("ZIP_DROP_LOG", "1".to_owned())));
+    }
+
+    #[test]
+    fn the_experimental_speed_switches_go_together_and_only_when_asked() {
+        let mut l = launcher(Settings::default());
+        for (name, _) in FAST_VARS {
+            assert!(MANAGED_VARS.contains(&name), "{name}");
+            assert!(!l.run_env().iter().any(|(n, _)| *n == name), "{name}");
+        }
+        l.settings.fast = true;
+        let env = l.run_env();
+        for (name, value) in FAST_VARS {
+            assert!(env.contains(&(name, value.to_owned())), "{name}");
+        }
     }
 
     #[test]

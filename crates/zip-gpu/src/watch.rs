@@ -4232,11 +4232,79 @@ fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
+    if let Some(protection) = page_protection(at) {
+        return protection == PAGE_READWRITE;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+/// The protection of the one page `at` lies in, where that page is in the
+/// process's working set (`None`: it is not, or the system would not say;
+/// a guard or no-access page never is).
+///
+/// `VirtualQuery` answers for the whole run of alike pages around an
+/// address and walks to its end: for a view of hundreds of megabytes,
+/// hundreds of microseconds with the address space held against every
+/// change of protection, and [`writable`] asks it on the title's write
+/// faults. TabahiAnand/OG_Neo3060ti 0fb1e38e, by way of
+/// EpicCrash05/victory-amd-6700xt 68100054: the title's threads went from
+/// 15.5-17.3 ms a frame to 2.8-3.3 ms there. `ZIP_PAGE_ASK=0`: the region,
+/// as before.
+fn page_protection(at: usize) -> Option<u32> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("ZIP_PAGE_ASK").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    // SAFETY: plain data, the address asked about set in it below.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = at as *mut _;
+    // SAFETY: our own process; an array of one record of that size.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(GetCurrentProcess(), std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32)
+    } != 0;
+    // SAFETY: every form of the answer is these bits.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    // Bit 0: the page is valid (in the working set); bits 4 to 14: its
+    // protection, as `PAGE_*`.
+    (ok && flags & 1 != 0).then_some(((flags >> 4) & 0x7ff) as u32)
+}
+
+#[cfg(test)]
+mod page_ask_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        VirtualProtect,
+    };
+
+    /// The one-page answer agrees with the region's: read-write, read-only,
+    /// and nothing for a page never touched (not in the working set).
+    #[test]
+    fn one_page_says_what_the_region_says() {
+        // SAFETY: a fresh allocation of ours, released at the end.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 3 << 12, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(at, 0);
+            (at as *mut u8).write_volatile(1);
+            ((at + 0x1000) as *mut u8).write_volatile(1);
+            let mut old = 0;
+            assert_ne!(VirtualProtect((at + 0x1000) as *const _, 0x1000, PAGE_READONLY, &mut old), 0);
+            assert_eq!(page_protection(at), Some(PAGE_READWRITE));
+            assert!(writable(at));
+            assert_eq!(page_protection(at + 0x1000).unwrap_or(PAGE_READONLY), PAGE_READONLY);
+            assert!(!writable(at + 0x1000));
+            assert_eq!(page_protection(at + 0x2000), None, "never touched");
+            assert!(writable(at + 0x2000), "the region's answer");
+            VirtualFree(at as *mut _, 0, MEM_RELEASE);
+        }
+    }
 }
 
 #[cfg(test)]

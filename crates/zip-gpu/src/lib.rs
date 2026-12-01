@@ -36,6 +36,14 @@ mod wc;
 mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// mimalloc as the process's allocator (`zip`'s default `mimalloc`
+/// feature): faster than the Windows heap in the submission paths. With
+/// `diagnostics`, `copystat`'s counting allocator is the one, over mimalloc;
+/// without, nothing installed it, and the feature built mimalloc in unused
+/// (elaboratecl/VIctory-AMD-4K 61a288c9).
+#[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

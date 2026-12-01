@@ -43,11 +43,10 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Ranges of title memory taken whole and the asking after which each
+    /// was ([`Shadow::copy_stale`], [`Ranged`]). A page a range holds in
+    /// part cannot say so in `copied`. Locked inside `copied`'s lock.
+    ranged: Mutex<Ranged>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3266,6 +3265,112 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
         .collect()
 }
 
+/// The ranges of a copy known to have been taken whole ([`Shadow::ranged`]):
+/// each `(from, to, asking)`.
+///
+/// `copied` notes a page only when a refresh holds all of it, so a page of
+/// one of the title's big buffers (the constants heap, the vertex pools)
+/// whose draws each read a few KB of it is never noted, and was copied
+/// again at every refresh, written or not, unless its range was one of the
+/// two `slots`. With hundreds of ranges of a copy in a submission those two
+/// are taken by others long before the same range is asked for again, so
+/// the same bytes were read and compared up to 19 times a frame
+/// (VIctory-NVIDIA's `RANGE_MEMO`: about 60 of 83 MB a frame of copies
+/// read again for nothing). The `memo` keeps more of them, by a hash of
+/// their ends: what a slot says has the same proof (the range was taken
+/// whole after that asking; a page of it written since is copied again),
+/// and `copied` is only ever raised, so a note that lives long is as good
+/// as one that lives short; a slot taken by another range only forgets.
+/// `ZIP_RANGE_MEMO=0`: the two slots alone.
+#[derive(Default)]
+struct Ranged {
+    /// The last range taken whole and the longest.
+    slots: [(usize, usize, u64); 2],
+    /// [`MEMO_SLOTS`] more, by [`memo_slot`]; none for small copies.
+    memo: Box<[(usize, usize, u64)]>,
+}
+
+/// Slots of a copy's memo ([`Ranged`]): 64 of 24 bytes, some 7 MB for the
+/// 4,500 copies of a play session.
+const MEMO_SLOTS: usize = 64;
+
+impl Ranged {
+    fn new(len: u64) -> Ranged {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("ZIP_RANGE_MEMO").is_none_or(|v| v != "0"));
+        let memo = on && len > 4096;
+        Ranged {
+            slots: Default::default(),
+            memo: vec![(0, 0, 0); if memo { MEMO_SLOTS } else { 0 }].into_boxed_slice(),
+        }
+    }
+
+    /// The latest asking after which a range that holds `[from, to)` was
+    /// taken whole (0: none is known).
+    fn held(&self, from: usize, to: usize) -> u64 {
+        let holds = |r: &(usize, usize, u64)| (r.0 <= from && to <= r.1).then_some(r.2);
+        let memo = self.memo.get(memo_slot(from, to, self.memo.len())).and_then(holds);
+        self.slots.iter().filter_map(holds).chain(memo).max().unwrap_or(0)
+    }
+
+    /// `[from, to)` taken whole as of asking `now`.
+    fn taken(&mut self, from: usize, to: usize, now: u64) {
+        self.slots[0] = (from, to, now);
+        if to - from >= self.slots[1].1 - self.slots[1].0 {
+            self.slots[1] = (from, to, now);
+        }
+        let slot = memo_slot(from, to, self.memo.len());
+        if let Some(m) = self.memo.get_mut(slot) {
+            *m = (from, to, now);
+        }
+    }
+}
+
+/// The memo's slot of `[from, to)` among `slots` (a power of two, or 0).
+fn memo_slot(from: usize, to: usize, slots: usize) -> usize {
+    let h = (from as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (to as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((h ^ (h >> 29)) as usize) & slots.saturating_sub(1)
+}
+
+#[cfg(test)]
+mod ranged_tests {
+    use super::*;
+
+    /// Ranges taken whole between two askings of the same one push it out
+    /// of the two slots; the memo still holds it.
+    #[test]
+    fn a_range_asked_again_after_many_others_is_known() {
+        let mut r = Ranged {
+            slots: Default::default(),
+            memo: vec![(0, 0, 0); MEMO_SLOTS].into_boxed_slice(),
+        };
+        r.taken(0x1000, 0x1800, 7);
+        for i in 0..20 {
+            r.taken(0x10_0000 + i * 0x100, 0x10_0000 + i * 0x100 + 0x80, 8 + i as u64);
+        }
+        // (None of the twenty hashes to its slot; one that did would only
+        // make it be copied again, as before.)
+        assert!((0..20usize).all(|i| {
+            memo_slot(0x10_0000 + i * 0x100, 0x10_0000 + i * 0x100 + 0x80, MEMO_SLOTS)
+                != memo_slot(0x1000, 0x1800, MEMO_SLOTS)
+        }));
+        assert_eq!(r.held(0x1000, 0x1800), 7);
+        // More than it is not held.
+        assert_eq!(r.held(0x0800, 0x1800), 0);
+    }
+
+    #[test]
+    fn without_a_memo_the_two_slots_answer_as_before() {
+        let mut r = Ranged::default();
+        r.taken(0, 0x1000, 1);
+        r.taken(0x2000, 0x2100, 2);
+        r.taken(0x3000, 0x3100, 3);
+        assert_eq!(r.held(0x100, 0x200), 1, "the longest");
+        assert_eq!(r.held(0x3000, 0x3100), 3, "the last");
+        assert_eq!(r.held(0x2000, 0x2100), 0, "neither");
+    }
+}
+
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
@@ -3823,7 +3928,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
-            ranged: Mutex::default(),
+            ranged: Mutex::new(Ranged::new(len)),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_count: std::sync::atomic::AtomicUsize::new(0),
@@ -4745,8 +4850,7 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        self.ranged.lock().unwrap_or_else(|e| e.into_inner()).held(from, to)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4894,11 +4998,7 @@ impl Shadow {
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+            self.ranged.lock().unwrap_or_else(|e| e.into_inner()).taken(from, to, now);
         }
         bytes
     }
