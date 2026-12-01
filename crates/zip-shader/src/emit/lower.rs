@@ -9373,14 +9373,40 @@ impl<'a> Lower<'a> {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
-                // hardware does (checked on the RX 6700 XT and WARP).
+                // hardware does (checked on the RX 6700 XT and WARP). Done
+                // here as well: in DXIL's own terms a conversion of a
+                // number out of range is undefined, and a driver may fold
+                // it with what follows (the title's culling programs turn
+                // `ceil(log2(x))` back into a float and take a minimum, for
+                // the level of a depth pyramid they read; a negative level
+                // there is a wrong read). The bound converted is the
+                // largest float below the integer range, so a number past
+                // it saturates to the range's top afterwards (+inf and
+                // 2^31 give 0x7fffffff, not 0x7fffff80).
+                let (low, high, top) = if name == "v_cvt_u32_f32" {
+                    (0.0f32, 4_294_967_040.0f32, u32::MAX)
+                } else {
+                    (-2_147_483_648.0f32, 2_147_483_520.0f32, i32::MAX as u32)
+                };
+                let nan = self.is_nan_f32(a);
+                let low = self.s.m.f32(low.to_bits());
+                let high = self.s.m.f32(high.to_bits());
+                let t = self.binary(35, a, low);
+                let t = self.binary(36, t, high);
+                let zero = self.s.m.f32(0);
+                let c = self.cur;
+                let over = self.s.m.cmp(c, pred::OGT, a, high);
+                a = self.s.m.select(c, nan, zero, t);
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
                 } else {
                     Cast::FpToSi
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let top = self.s.m.i32(top);
+                let r = self.s.m.select(c, over, top, r);
                 int(self, r)
+
             }
             "v_cvt_f32_f64" => {
                 let (lo, hi) = self.f64_pair(inst, 0)?;

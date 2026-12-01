@@ -1244,8 +1244,40 @@ fn v_cvt_u16_and_i16_f16_saturate() {
     }
 }
 
+/// Past the 32-bit range (+inf included) the conversions give the range's
+/// top, 0xffffffff and 0x7fffffff (RDNA2 ISA: out-of-range values
+/// saturate), not the largest float below it converted (0xffffff00,
+/// 0x7fffff80); NaN gives 0.
+#[test]
+fn v_cvt_u32_and_i32_f32_saturate_to_the_top() {
+    let cases: &[(f32, u32, u32)] = &[
+        // (input, u32 result, i32 result)
+        (4_294_967_040.0, 0xFFFF_FF00, 0x7FFF_FFFF),
+        (4_294_967_296.0, 0xFFFF_FFFF, 0x7FFF_FFFF),
+        (2_147_483_520.0, 0x7FFF_FF80, 0x7FFF_FF80),
+        (2_147_483_648.0, 0x8000_0000, 0x7FFF_FFFF),
+        (3.0e38, 0xFFFF_FFFF, 0x7FFF_FFFF),
+        (f32::INFINITY, 0xFFFF_FFFF, 0x7FFF_FFFF),
+        (f32::NEG_INFINITY, 0, 0x8000_0000),
+        (-2_147_483_648.0, 0, 0x8000_0000),
+        (-3.0e38, 0, 0x8000_0000),
+        (f32::NAN, 0, 0),
+        (-1.5, 0, 0xFFFF_FFFF),
+        (1.5, 1, 1),
+    ];
+    for (op, what, pick) in [(0x007u16, "v_cvt_u32_f32", 0usize), (0x008, "v_cvt_i32_f32", 1)] {
+        let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|c| [c.0.to_bits(), 0, 0, 0]).collect();
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            let want = if pick == 0 { cases[i].1 } else { cases[i].2 };
+            assert_eq!(got, want, "{backend}: {what}({}) = {got:#010x}, want {want:#010x}", cases[i].0);
+        });
+    }
+}
+
 #[test]
 fn v_cvt_f16_u16_and_i16_widen_the_integer_first() {
+
     // v_mov_b32 v0, 0; v_cvt_f16_u16 / v_cvt_f16_i16 v0, v1 (VOP1 0x050 / 0x051).
     // Only integers f16 holds exactly: how the others round is the narrowing's
     // business, not this conversion's. `None`: the result depends on rounding.
