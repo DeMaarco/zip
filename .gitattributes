@@ -3,5 +3,7 @@
 # Windows scripts: cmd needs CRLF to read labels and blocks reliably.
 *.cmd text eol=crlf
 *.bat text eol=crlf
+# Git hooks run under sh, which takes a CR at a line's end as part of it.
+/.githooks/* text eol=lf
 # AMD's FSR upscaler: kept byte for byte (its git blob hash is checked).
 /fidelityfx/*.dll binary
