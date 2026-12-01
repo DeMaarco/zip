@@ -1,5 +1,6 @@
 # Copy to `zip.toml` (git-ignored) and point it at YOUR files.
-# Every path must be OUTSIDE the repository; the tools refuse otherwise.
+# Every path must be OUTSIDE the repository (the tools refuse otherwise),
+# except the cache, which by default is the project's own `cache` folder.
 # Environment variables (shown below) take precedence over this file.
 # ZIP_CONFIG selects a different config file.
 
@@ -7,7 +8,10 @@
 # Your own dump of the title.     env: ZIP_GAME_DIR
 game_dir = 'D:\zip-data\game'
 
-# Derived data. Default: %LOCALAPPDATA%\zip\cache.   env: ZIP_CACHE_DIR
+# Derived data: translated shaders (shaders\), pipelines (pipelines\), the
+# prepared executable (images\), the AMD driver's cache (driver-cache\).
+# Default: the project's `cache` folder (git-ignored); run from outside a
+# checkout, %LOCALAPPDATA%\zip\cache.   env: ZIP_CACHE_DIR
 # cache_dir = 'D:\zip-data\cache'
 
 # What titles save (persistent local storage), kept apart from the cache.

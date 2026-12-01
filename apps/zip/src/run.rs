@@ -177,7 +177,7 @@ pub fn run(
         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
         fsr_4k::prepare_fsr_4k(&mut prepared, preset, !ultrawide_mod())?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
-            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set ZIP_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll: run `cargo xtask fidelityfx` (it goes in the project's fidelityfx folder), or set ZIP_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
         // Select the provider before the first lookup builds the import registry.
         zip_hle::modules::fidelityfx::use_host_dir(dir)
@@ -194,7 +194,7 @@ pub fn run(
     } else {
         if std::env::var_os("ZIP_FSR_PC").is_some_and(|v| v == "1") {
             let dir = cfg.fidelityfx_dir.as_deref().context(
-                "ZIP_FSR_PC=1 requires amd_fidelityfx_upscaler_dx12.dll. Set ZIP_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+                "ZIP_FSR_PC=1 requires amd_fidelityfx_upscaler_dx12.dll: run `cargo xtask fidelityfx` (it goes in the project's fidelityfx folder), or set ZIP_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
             )?;
             zip_hle::modules::fidelityfx::use_host_dir(dir)
                 .map_err(anyhow::Error::msg)
@@ -388,14 +388,20 @@ pub fn run(
     zip_loader::report_crashes();
     zip_loader::set_before_thread_shutdown(zip_hle::known_pipelines::flush);
     // Crash reports beside the run log when there is one (the launcher's
-    // logs folder, which is what people zip and send); else in the title's
-    // data folder as before.
+    // logs folder, which is what people zip and send); else in the project's
+    // `logs` folder (git-ignored); else, outside a source tree or if that
+    // folder cannot be made, in the title's data folder as before.
     let crash_log = std::env::var_os("ZIP_LOG_FILE")
         .filter(|v| !v.is_empty())
         .map(|v| {
             let run_log = std::path::PathBuf::from(v);
             let stem = run_log.file_stem().map_or_else(|| "run".into(), |s| s.to_string_lossy().into_owned());
             run_log.with_file_name(format!("{stem}-crashes.log"))
+        })
+        .or_else(|| {
+            let logs = zip_core::project_logs_dir()?;
+            std::fs::create_dir_all(&logs).ok()?;
+            Some(logs.join("crashes.log"))
         })
         .unwrap_or_else(|| temp.with_file_name("crashes.log"));
     tracing::info!(path = %crash_log.display(), "crash reports (stack, registers, the title's last output) go to");

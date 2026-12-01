@@ -1,4 +1,5 @@
-//! Rule #1, enforced at runtime: game-derived data never lands in the repo.
+//! Rule #1, enforced at runtime: game-derived data never lands in the repo,
+//! except in its git-ignored [`CACHE_FOLDER`].
 //!
 //! Everything Zip produces from the user's files (converted assets,
 //! prepared images, shader caches, crash dumps) is as much "from the game"
@@ -32,7 +33,14 @@ pub enum PolicyError {
     },
 }
 
-/// Returns `Ok` only if `path` is outside every Zip source tree.
+/// The one folder of a source tree that may hold game-derived data: the
+/// cache (translated shaders, pipelines, prepared images), by the owner's
+/// decision (2026-12-01). It is git-ignored (`/cache/`), and `cargo xtask
+/// policy` refuses its files (`.bin` and the like are not on the allowlist).
+pub const CACHE_FOLDER: &str = "cache";
+
+/// Returns `Ok` only if `path` is outside every Zip source tree, or inside
+/// a tree's [`CACHE_FOLDER`].
 ///
 /// `path` does not have to exist yet. Two checks are made:
 /// 1. it is not below the source tree this binary was built from;
@@ -40,10 +48,12 @@ pub enum PolicyError {
 ///    other clones/copies of the repository).
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
+    let in_cache = |root: &Path| resolved.starts_with(root.join(CACHE_FOLDER));
 
     if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
         && root.join(ROOT_MARKER).is_file()
         && resolved.starts_with(&root)
+        && !in_cache(&root)
     {
         return Err(PolicyError::InsideRepo {
             path: path.to_path_buf(),
@@ -52,7 +62,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     }
 
     for ancestor in resolved.ancestors() {
-        if ancestor.join(ROOT_MARKER).is_file() {
+        if ancestor.join(ROOT_MARKER).is_file() && !in_cache(ancestor) {
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),
@@ -60,6 +70,56 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
         }
     }
     Ok(())
+}
+
+/// The source tree Zip runs from, found from where things are now, never
+/// from a path fixed at build time, so a checkout anywhere (another drive,
+/// another PC) is its own: the first ancestor of the running executable
+/// with the [`ROOT_MARKER`] (`target\release\zip.exe` in a checkout), else
+/// of the working directory (`cargo run` with a target folder elsewhere);
+/// `None` if neither is inside a source tree.
+pub fn project_root() -> Option<PathBuf> {
+    let tree_of = |start: PathBuf| {
+        let start = std::fs::canonicalize(start).ok()?;
+        start
+            .ancestors()
+            .find(|a| a.join(ROOT_MARKER).is_file())
+            .map(Path::to_path_buf)
+    };
+    std::env::current_exe()
+        .ok()
+        .and_then(tree_of)
+        .or_else(|| std::env::current_dir().ok().and_then(tree_of))
+        .map(without_verbatim_prefix)
+}
+
+/// `C:\…` for the `\\?\C:\…` that canonicalizing gives on Windows (what is
+/// printed, and what DLL loading is handed); other paths unchanged.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// The project's `logs` folder: where crash reports go when no run log is
+/// named (`ZIP_LOG_FILE`). It is git-ignored (`/logs/`), and `cargo xtask
+/// policy` refuses a tracked `.log` (not on its allowlist): the reports
+/// carry the title's debug output.
+pub fn project_logs_dir() -> Option<PathBuf> {
+    Some(project_root()?.join("logs"))
+}
+
+/// The project's [`CACHE_FOLDER`]: the default cache folder.
+pub fn project_cache_dir() -> Option<PathBuf> {
+    Some(project_root()?.join(CACHE_FOLDER))
+}
+
+/// The project's `fidelityfx` folder, if it has AMD's PC FSR upscaler
+/// (`cargo xtask fidelityfx`): the default FidelityFX folder.
+pub fn project_fidelityfx_dir() -> Option<PathBuf> {
+    let dir = project_root()?.join("fidelityfx");
+    dir.join(crate::config::FIDELITYFX_DLL).is_file().then_some(dir)
 }
 
 /// Canonicalizes the longest existing prefix of `path` and re-appends the
@@ -128,14 +188,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_projects_cache_folder_alone_may_hold_derived_data() {
+        let root = compiled_workspace_root();
+        assert!(ensure_outside_repo(&root.join(CACHE_FOLDER).join("shaders")).is_ok());
+        assert!(ensure_outside_repo(&root.join(CACHE_FOLDER)).is_ok());
+        for elsewhere in [
+            root.join("cachex"),
+            root.join(CACHE_FOLDER).join("..").join("assets"),
+            root.join("crates").join(CACHE_FOLDER),
+        ] {
+            assert!(
+                matches!(ensure_outside_repo(&elsewhere), Err(PolicyError::InsideRepo { .. })),
+                "{}",
+                elsewhere.display()
+            );
+        }
+        let root = without_verbatim_prefix(std::fs::canonicalize(root).unwrap());
+        assert_eq!(project_cache_dir(), Some(root.join(CACHE_FOLDER)));
+    }
+
+    #[test]
     fn rejects_paths_inside_this_repo() {
-        let inside = compiled_workspace_root().join("cache").join("textures");
+        let inside = compiled_workspace_root().join("assets").join("textures");
         assert!(matches!(
             ensure_outside_repo(&inside),
             Err(PolicyError::InsideRepo { .. })
         ));
         let sneaky = std::env::temp_dir().join("..").join("x"); // sanity: no panic
         let _ = ensure_outside_repo(&sneaky);
+    }
+
+    #[test]
+    fn verbatim_drive_paths_lose_their_prefix() {
+        assert_eq!(
+            without_verbatim_prefix(PathBuf::from(r"\\?\C:\zip")),
+            PathBuf::from(r"C:\zip")
+        );
+        let unc = PathBuf::from(r"\\?\UNC\server\share");
+        assert_eq!(without_verbatim_prefix(unc.clone()), unc);
+    }
+
+    #[test]
+    fn the_logs_folder_is_in_this_source_tree() {
+        let root = without_verbatim_prefix(std::fs::canonicalize(compiled_workspace_root()).unwrap());
+        assert_eq!(project_root(), Some(root.clone()));
+        assert_eq!(project_logs_dir(), Some(root.join("logs")));
+    }
+
+    #[test]
+    fn the_fidelityfx_folder_counts_only_with_the_upscaler() {
+        let root = without_verbatim_prefix(std::fs::canonicalize(compiled_workspace_root()).unwrap());
+        let dir = root.join("fidelityfx");
+        let expected = dir.join(crate::config::FIDELITYFX_DLL).is_file().then_some(dir);
+        assert_eq!(project_fidelityfx_dir(), expected);
     }
 
     #[test]
@@ -153,7 +258,9 @@ mod tests {
     fn rejects_other_clones_via_marker() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(ROOT_MARKER), "").unwrap();
-        assert!(ensure_outside_repo(&tmp.path().join("cache")).is_err());
+        assert!(ensure_outside_repo(&tmp.path().join("assets")).is_err());
+        // (Any clone's own cache folder is allowed, as this one's is.)
+        assert!(ensure_outside_repo(&tmp.path().join(CACHE_FOLDER).join("shaders")).is_ok());
     }
 
     #[test]

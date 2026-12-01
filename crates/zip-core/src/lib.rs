@@ -10,4 +10,7 @@ pub mod logging;
 pub mod policy;
 
 pub use config::Config;
-pub use policy::{PolicyError, ensure_outside_repo};
+pub use policy::{
+    PolicyError, ensure_outside_repo, project_cache_dir, project_fidelityfx_dir, project_logs_dir,
+    project_root,
+};

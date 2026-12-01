@@ -11,11 +11,16 @@ use serde::Deserialize;
 
 use crate::policy::ensure_outside_repo;
 
+/// AMD's PC FSR upscaler, in [`Config::fidelityfx_dir`].
+pub const FIDELITYFX_DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
+
 #[derive(Debug, Default, Clone)]
 pub struct Config {
     /// The user's dump of the title.
     pub game_dir: Option<PathBuf>,
-    /// Folder containing the PC FidelityFX upscaler for the optional FSR profile.
+    /// Folder containing the PC FidelityFX upscaler for the optional FSR
+    /// profile; without a setting, the project's `fidelityfx` folder when
+    /// it has one.
     pub fidelityfx_dir: Option<PathBuf>,
     /// Root for all derived data. Always outside the repository.
     pub cache_dir: PathBuf,
@@ -73,7 +78,11 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
-        Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
+        let mut config = Self::resolve(parsed.paths, source, |k| std::env::var_os(k))?;
+        if config.fidelityfx_dir.is_none() {
+            config.fidelityfx_dir = crate::policy::project_fidelityfx_dir();
+        }
+        Ok(config)
     }
 
     fn resolve(
@@ -88,8 +97,11 @@ impl Config {
                 .collect(),
             _ => file.test_titles,
         };
+        // Without a setting: the project's `cache` folder, else (outside a
+        // source tree) the user's.
         let cache_dir = env_path("ZIP_CACHE_DIR")
             .or(file.cache_dir)
+            .or_else(crate::policy::project_cache_dir)
             .map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("ZIP_DATA_DIR")
             .or(file.data_dir)

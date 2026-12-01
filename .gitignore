@@ -16,6 +16,7 @@
 
 # Local configuration (contains paths to YOUR files)
 /zip.toml
+/zip-launcher.toml
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -25,12 +26,18 @@
 /dump/
 /dumps/
 /extracted/
-/cache/
 /out/
+# Zip's cache (translated shaders, pipelines, prepared images): the one
+# place in the tree game-derived data may be written to (zip-core's policy).
+/cache/
+# Crash reports (they carry the title's debug output).
+/logs/
 
 # Executables, libraries, symbols
 *.exe
 *.dll
+# The one exception: AMD's PC FSR upscaler (fidelityfx/README.md).
+!/fidelityfx/amd_fidelityfx_upscaler_dx12.dll
 *.pdb
 *.lib
 *.sys
