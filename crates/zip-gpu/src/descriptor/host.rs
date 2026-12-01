@@ -27,7 +27,13 @@ impl Slots {
 
     fn put(&self, slot: u32) {
         if let Some(bits) = self.0.get(slot as usize / 64) {
-            bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
+            let bit = 1 << (slot % 64);
+            // (Read first: set already, nearly always, and a write of the
+            // word from every thread that makes slots near it is a line
+            // they all pass between them.)
+            if bits.load(std::sync::atomic::Ordering::Acquire) & bit == 0 {
+                bits.fetch_or(bit, std::sync::atomic::Ordering::AcqRel);
+            }
         }
     }
 
@@ -3155,11 +3161,11 @@ impl HostHeap {
         // view of a texture object.
         let texture = match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                bump(&PLACED_TEXTURE_SLOTS, 0);
                 true
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                bump(&OBJECT_TEXTURE_SLOTS, 1);
                 true
             }
             _ => false,
@@ -3189,11 +3195,11 @@ impl HostHeap {
             self.spanned.0.get(index as usize / 64).is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
         };
         let stale = if placed_view.is_none() && !in_spans(index) && spans_quick() {
-            SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bump(&SPANS_QUICK[0], 2);
             Vec::new()
         } else {
             use std::sync::atomic::Ordering::Relaxed;
-            SPANS_QUICK[1].fetch_add(1, Relaxed);
+            bump(&SPANS_QUICK[1], 3);
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
@@ -5965,8 +5971,31 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+thread_local! {
+    /// Counts of this thread not added to their counters yet ([`bump`]).
+    static BUMPS: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// One more for `counter` (the `which`th of [`BUMPS`]), added in batches of
+/// 64: `note_buffer` counted each slot made, from every thread that makes
+/// slots, on the same few lines (ReVIctory: with the rest of it, 6-10 % of
+/// the views threads' time). The counters are for the log lines; a thread's
+/// last 63 may not be in them yet.
+fn bump(counter: &std::sync::atomic::AtomicU64, which: usize) {
+    BUMPS.with(|b| {
+        let mut all = b.get();
+        all[which] += 1;
+        if all[which] >= 64 {
+            counter.fetch_add(u64::from(all[which]), std::sync::atomic::Ordering::Relaxed);
+            all[which] = 0;
+        }
+        b.set(all);
+    });
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     /// Raw views (constant buffers are made raw too) start on 16 bytes of
