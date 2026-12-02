@@ -6355,14 +6355,20 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    if quick && let Some(shadow) = recent(address, end) {
+        return Some(shadow);
+    }
     let (key, entry_end) = {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match innermost(&map, address, end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((key, Entry { shadow: Some(shadow), end: entry_end })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, stamp(address, len), shadow);
+                    if let Some(reach) = reach(&map, *key) {
+                        remember_recent(key.0, reach, *entry_end, shadow);
+                    }
                 }
                 return Some(shadow.clone());
             }
@@ -6407,6 +6413,204 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             drop(made);
             lookup_locked(address, end, len, any)
         }
+    }
+}
+
+/// The buffer an ask of `[address, end)` finds: the innermost of the 64
+/// that start at or below `address` and end at or past `end`.
+fn innermost(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(&(u64, usize), &Entry)> {
+    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end)
+}
+
+/// Where every ask that starts at or past the buffer at `key` and ends by
+/// its end finds it ([`innermost`]): up to the next buffer's start, within
+/// the buffer. `None` if another buffer starts where it does.
+fn reach(map: &BTreeMap<(u64, usize), Entry>, key: (u64, usize)) -> Option<u64> {
+    let mut from = map.range(key..);
+    let end = from.next().filter(|(k, _)| **k == key)?.1.end;
+    match from.next() {
+        Some((next, _)) if next.0 == key.0 => None,
+        Some((next, _)) => Some(next.0.min(end)),
+        None => Some(end),
+    }
+}
+
+/// A buffer a thread found lately, by the stretch where every ask finds it
+/// ([`reach`]): `[start, reach)`, asks ending by `end`, the counts of the
+/// stretch then, and the copy.
+#[derive(Clone)]
+struct Recent {
+    start: u64,
+    reach: u64,
+    end: u64,
+    at: Stamp,
+    shadow: std::sync::Weak<Shadow>,
+}
+
+/// How many [`Recent`] a thread keeps.
+const RECENT_MOST: usize = 8;
+
+thread_local! {
+    /// The last buffers this thread found, and where the next goes
+    /// (`ZIP_RECENT_FIND`, on). The title's per-draw views lie at new
+    /// offsets of a few big buffers each draw: [`FOUND`], by ask, misses
+    /// them all, and each went through the map's lock and a dozen of its
+    /// nodes (ReVIctory: a sixth of the translating threads' time).
+    static RECENT: std::cell::RefCell<([Option<Recent>; RECENT_MOST], usize)> =
+        const { std::cell::RefCell::new(([const { None }; RECENT_MOST], 0)) };
+}
+
+/// Whether [`RECENT`] is kept (`ZIP_RECENT_FIND=0`: not).
+fn recent_find() -> bool {
+    crate::toggled!("ZIP_RECENT_FIND")
+}
+
+/// The buffer a recent find says `[address, end)` is in, if nothing in its
+/// stretch changed since.
+fn recent(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    if !recent_find() {
+        return None;
+    }
+    recent_in(&CHANGES, found_scoped(), address, end)
+}
+
+fn recent_in(changes: &Changes, scoped: bool, address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let r = RECENT.with(|r| {
+        let r = r.borrow();
+        r.0.iter().flatten().find(|r| r.start <= address && address < r.reach && end <= r.end).cloned()
+    })?;
+    let now = || changes.stamp(r.start, r.reach - r.start, scoped);
+    if now() != Some(r.at) {
+        return None;
+    }
+    let shadow = r.shadow.upgrade()?;
+    // As [`found`]: whoever takes a copy out counts first.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (now() == Some(r.at)).then_some(shadow)
+}
+
+/// Remembers that asks in `[start, reach)` ending by `end` find `shadow`
+/// (under the map's read lock).
+fn remember_recent(start: u64, reach: u64, end: u64, shadow: &Arc<Shadow>) {
+    if recent_find() {
+        remember_recent_in(&CHANGES, found_scoped(), start, reach, end, shadow);
+    }
+}
+
+fn remember_recent_in(changes: &Changes, scoped: bool, start: u64, reach: u64, end: u64, shadow: &Arc<Shadow>) {
+    if reach <= start {
+        return;
+    }
+    let Some(at) = changes.stamp(start, reach - start, scoped) else {
+        return;
+    };
+    keep_recent(Recent {
+        start,
+        reach,
+        end,
+        at,
+        shadow: Arc::downgrade(shadow),
+    });
+}
+
+fn keep_recent(new: Recent) {
+    RECENT.with(|r| {
+        let mut r = r.borrow_mut();
+        // The same stretch again: renewed in place.
+        if let Some(slot) = r.0.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.start == new.start)) {
+            *slot = Some(new);
+            return;
+        }
+        let next = r.1;
+        r.0[next] = Some(new);
+        r.1 = (next + 1) % RECENT_MOST;
+    });
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    fn entry(end: u64) -> Entry {
+        Entry { end, shadow: None }
+    }
+
+    /// Buffers side by side, nested, overlapping and sharing a start.
+    fn buffers() -> BTreeMap<(u64, usize), Entry> {
+        let mut map = BTreeMap::new();
+        let base = 0x10_0000_0000u64;
+        map.insert((base, 1), entry(base + 4 * MIB));
+        map.insert((base + MIB, 2), entry(base + MIB + 4096));
+        map.insert((base + 3 * MIB, 3), entry(base + 5 * MIB));
+        map.insert((base + 8 * MIB, 4), entry(base + 9 * MIB));
+        map.insert((base + 8 * MIB, 5), entry(base + 8 * MIB + 256));
+        map.insert((base + 12 * MIB, 6), entry(base + 12 * MIB + 64));
+        map
+    }
+
+    #[test]
+    fn every_ask_in_a_stretch_finds_its_buffer() {
+        let map = buffers();
+        let mut stretches = 0;
+        for (&key, e) in &map {
+            let Some(reach) = reach(&map, key) else {
+                continue;
+            };
+            stretches += 1;
+            assert!(key.0 < reach && reach <= e.end);
+            let step = ((reach - key.0) / 97).max(1);
+            for address in (key.0..reach).step_by(step as usize).chain([reach - 1]) {
+                for end in [address + 1, address + 16, e.end].into_iter().filter(|&end| end <= e.end) {
+                    let found = innermost(&map, address, end).map(|(k, _)| *k);
+                    assert_eq!(found, Some(key), "{address:#x}..{end:#x}");
+                }
+            }
+        }
+        // Not the one whose start another shares.
+        assert_eq!(stretches, map.len() - 1);
+        let base = 0x10_0000_0000u64;
+        assert_eq!(reach(&map, (base, 1)), Some(base + MIB), "up to the next start");
+        assert_eq!(reach(&map, (base + MIB, 2)), Some(base + MIB + 4096), "within the buffer");
+        assert_eq!(reach(&map, (base + 8 * MIB, 4)), None, "a start shared");
+        assert_eq!(reach(&map, (base + 12 * MIB, 6)), Some(base + 12 * MIB + 64), "the last");
+        assert_eq!(reach(&map, (base + 2 * MIB, 9)), None, "not a buffer");
+    }
+
+    #[test]
+    fn a_recent_find_answers_its_stretch_until_it_changes() {
+        let c = Box::new(Changes::new());
+        let start = 0x7ead_0000_0000_0000u64 + (5 << SCOPE_SHIFT);
+        let shadow = Shadow::unbacked(start, std::ptr::null_mut(), 1 << 16, false);
+        remember_recent_in(&c, true, start, start + 4 * MIB, start + 6 * MIB, &shadow);
+        let found = |address: u64, end: u64| recent_in(&c, true, address, end).is_some_and(|s| Arc::ptr_eq(&s, &shadow));
+        assert!(found(start, start + 1));
+        assert!(found(start + 4 * MIB - 1, start + 6 * MIB));
+        assert!(!found(start + 4 * MIB, start + 4 * MIB + 1), "past the stretch");
+        assert!(!found(start + 64, start + 6 * MIB + 1), "past the buffer");
+        assert!(!found(start - 1, start + 1), "before it");
+        // A change far away leaves it; one in the stretch voids it.
+        c.changed(start + (40 << SCOPE_SHIFT), start + (40 << SCOPE_SHIFT) + 64, true);
+        assert!(found(start + 64, start + 128));
+        c.changed(start + 2 * MIB, start + 2 * MIB + 64, true);
+        assert!(!found(start + 64, start + 128));
+        // Found again: renewed in place, not a second entry.
+        remember_recent_in(&c, true, start, start + 4 * MIB, start + 6 * MIB, &shadow);
+        assert!(found(start + 64, start + 128));
+        assert_eq!(RECENT.with(|r| r.borrow().0.iter().flatten().count()), 1);
+        // A copy nobody holds any more is not handed out.
+        let far = start + (16 << SCOPE_SHIFT);
+        keep_recent(Recent {
+            start: far,
+            reach: far + MIB,
+            end: far + MIB,
+            at: c.stamp(far, MIB, true).unwrap(),
+            shadow: std::sync::Weak::new(),
+        });
+        assert!(recent_in(&c, true, far, far + 1).is_none());
+        // The switch turned: kept one way, not answered the other.
+        assert!(recent_in(&c, false, start + 64, start + 128).is_none());
     }
 }
 
