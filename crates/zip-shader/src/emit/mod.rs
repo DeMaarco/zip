@@ -88,6 +88,8 @@ mod cube_lod_tests;
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+#[cfg(all(test, windows))]
+mod isa_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
@@ -104,6 +106,8 @@ pub mod validator;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
+#[cfg(all(test, windows))]
+mod typed_half_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]

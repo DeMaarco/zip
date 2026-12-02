@@ -105,6 +105,17 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_with(body, threads, lds_bytes, &[])
+}
+
+/// [`build_cs`] with more resources in the table after the result's UAV
+/// (`more`: their used-resource entries; `body` loads their descriptors).
+pub(super) fn build_cs_with(
+    body: &[u32],
+    threads: u32,
+    lds_bytes: u32,
+    more: &[UsedResource],
+) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -150,7 +161,10 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
             dwords: 4,
             user_data: 4,
             slot: 1,
-        }],
+        }]
+        .into_iter()
+        .chain(more.iter().copied())
+        .collect(),
         io: StageIo::Cs(ComputeIo {
             rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
             threads: [threads, 1, 1],
