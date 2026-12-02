@@ -407,11 +407,18 @@ pub fn summary(text: &str) -> String {
         .iter()
         .filter(|l| l.contains("host memory pressure"))
         .count();
+    // (Said at the 1st, 2nd, 4th... time: at least so many.)
+    let blocks = lines.iter().rev().find_map(|l| {
+        l.contains("no new block of texture memory")
+            .then(|| num(l, "so_far="))
+            .flatten()
+    });
     let _ = writeln!(
         out,
-        "textures refused for want of room: {}; brought up to date with no room: {}; host memory pressure: {pressure}x",
+        "textures refused for want of room: {}; brought up to date with no room: {}; new texture blocks not made at the card's budget: {}; host memory pressure: {pressure}x",
         refused.map_or("?".to_owned(), |n| format!("{n:.0}")),
         stale.map_or("0".to_owned(), |n| format!("{n:.0}")),
+        blocks.map_or("0".to_owned(), |n| format!("{n:.0} or more")),
     );
 
     // Pipelines.

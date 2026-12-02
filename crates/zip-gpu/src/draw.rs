@@ -3598,6 +3598,7 @@ impl State {
                 }
             }
             let late = late && ahead.is_none();
+            let mut waits_for_block = false;
             if let Some(view) = &view
                 && ahead.is_none()
             {
@@ -3605,8 +3606,30 @@ impl State {
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 let _ = crate::residency::take_staging_deferred();
+                let _ = crate::pool::take_refused();
                 readable(list, sampled.kind, view);
                 crate::texture::PICKING.set(None);
+                waits_for_block = crate::pool::take_refused();
+            }
+            // No block had a piece for its host copy and the card is at its
+            // budget (`pool::texture`): held back as a texture refused for
+            // want of room is, and the pass goes on with the others, which
+            // may fit the pieces there are. (Stopping the pass, as for a
+            // staging buffer put off below, would leave every slot behind
+            // this one waiting while the card stays over its line.)
+            if waits_for_block {
+                let _ = crate::residency::take_staging_deferred();
+                refused += 1;
+                crate::descriptor::host::TEX_HEALTH[4].fetch_add(1, Ordering::Relaxed);
+                if full_card_pass() {
+                    host.texture_slot_held(index, write, frame + most);
+                    if refused > 1024 {
+                        break;
+                    }
+                } else if refused > 256 {
+                    break;
+                }
+                continue;
             }
             // A staging buffer refused or put off (`crate::residency`) leaves
             // the slot due: marking it served would lose its only retry.

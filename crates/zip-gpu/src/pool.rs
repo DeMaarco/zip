@@ -38,6 +38,53 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
+thread_local! {
+    /// The last [`texture`] on this thread made no new block, the texture
+    /// being one that can wait and the card at its budget ([`waits_for_room`]).
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Since the start: new texture blocks not made by [`waits_for_room`].
+pub(crate) static BLOCKS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the last [`texture`] on this thread made no new block for a
+/// texture that can wait ([`waits_for_room`]).
+pub(crate) fn refused() -> bool {
+    REFUSED.get()
+}
+
+/// [`refused`], cleared.
+pub(crate) fn take_refused() -> bool {
+    REFUSED.replace(false)
+}
+
+/// Whether new texture blocks stop at the card's budget (`ZIP_BLOCK_BUDGET=0`:
+/// made whatever the card holds, as before).
+fn block_budget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIP_BLOCK_BUDGET").is_none_or(|v| v != "0"))
+}
+
+/// Whether no new block is made now for a texture: one that can wait
+/// (`speculative`: the texture pass's, of a slot shaders pick by index, not
+/// a bake's, nor one a draw samples now), while the card's memory in use
+/// with the block would pass the budget the system gives it.
+///
+/// The texture pass asks whether there is room (`resource::room`) counting
+/// what is free in the blocks as room, which it is for a texture that fits
+/// in it; but that is pieces between textures, and one that fits in none
+/// took a new block, with no look at the card. In an RX 7700 XT run (budget
+/// 10.6 GB, 2026-12-01) blocks were added ten times (1,152 MB) with the card
+/// at 97 % of its budget or more, seven of them at 100 to 106 % while 0.5
+/// to 1.3 GB lay free in the blocks; the card stood 0.6 GB over its budget
+/// from the sixth minute to the end (blocks go back only when all of one is
+/// free), and the system moved its memory into the PC's. Such a texture now
+/// waits as one refused for want of room does, and goes into a block when
+/// one of its pieces fits it or the card is under its budget again.
+fn waits_for_room(speculative: bool, memory: Option<[u64; 4]>) -> bool {
+    speculative && matches!(memory, Some([budget, used, ..]) if budget > 0 && used.saturating_add(BLOCK) > budget)
+}
+
 /// `ZIP_POOL_RECLAIM`: sweep empty 64 MiB texture blocks as soon as VRAM
 /// reaches 85 % of budget (even without `ZIP_RESIDENCY=1`; `0`: as before;
 /// on by default).
@@ -812,6 +859,7 @@ pub(crate) unsafe fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    REFUSED.set(false);
     if !on() {
         return None;
     }
@@ -837,6 +885,20 @@ pub(crate) unsafe fn texture(
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+        // (Asked only when no block has a piece for it: some fifteen times a
+        // run.)
+        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+        if block_budget() && waits_for_room(speculative, crate::host::host().and_then(|h| h.video_memory())) {
+            REFUSED.set(true);
+            let n = BLOCKS_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    so_far = n,
+                    "no new block of texture memory: the card is at its budget, and a texture that can wait waits (ZIP_BLOCK_BUDGET=0: made)"
+                );
+            }
+            return None;
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1051,6 +1113,23 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    /// A texture that can wait gets no new block that would take the card
+    /// past its budget; one a draw needs now does, and a card that reports
+    /// no budget sets no line.
+    #[test]
+    fn a_new_block_waits_at_the_card_s_budget() {
+        const MB: u64 = 1 << 20;
+        let card = |used_mb: u64| Some([10_567 * MB, used_mb * MB, 15_162 * MB, 5_000 * MB]);
+        // The run's moments: 97 %, 100 %, 106 % of the budget.
+        assert!(!waits_for_room(true, card(10_250)), "a block still fits under it");
+        assert!(waits_for_room(true, card(10_520)), "the block would pass it");
+        assert!(waits_for_room(true, card(11_200)));
+        // A draw's texture, a bake's: made as before.
+        assert!(!waits_for_room(false, card(11_200)));
+        assert!(!waits_for_room(true, None));
+        assert!(!waits_for_room(true, Some([0, 11_200 * MB, 0, 0])));
     }
 
     #[test]

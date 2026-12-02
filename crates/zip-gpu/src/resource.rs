@@ -1766,9 +1766,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // Only permanently mark `refused` when the GPU genuinely rejected
             // the format/description under healthy VRAM/commit headroom; never
             // permanently kill a texture on a transient memory/OOM dip.
+            // (Nor when it waits for a block, the card at its budget:
+            // `pool::texture`.)
             let transient = crate::residency::upload_refused()
                 || crate::host::emergency_pressure()
-                || !room_lately();
+                || !room_lately()
+                || crate::pool::refused();
             if !transient {
                 r.host.refused.store(true, Relaxed);
             }
@@ -2856,19 +2859,27 @@ fn host_texture_as(
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+    {
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
+        let pooled = unsafe {
             crate::pool::texture(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
             )
+        };
+        if let Some(t) = pooled {
+            crate::host::name(&t, || {
+                format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+            });
+            return Some(t);
         }
-    {
-        crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
-        });
-        return Some(t);
+        // No new block for a texture that can wait while the card is at
+        // its budget (`pool::texture`): nor memory of its own outside the
+        // blocks, which would take the same room.
+        if crate::pool::refused() {
+            return None;
+        }
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
