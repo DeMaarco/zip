@@ -6184,6 +6184,51 @@ mod found_tests {
     }
 
     #[test]
+    fn buffers_put_inside_one_past_the_lookups_reach_void_what_was_found_of_it() {
+        let c = fresh();
+        let mut map = BTreeMap::new();
+        // A big buffer over ten scopes, and an ask near its end.
+        let big = scope(100);
+        insert(&mut map, &c, true, 1, big, 10 << SCOPE_SHIFT);
+        let (address, end) = (scope(108) + 5 * MIB, scope(108) + 5 * MIB + 64);
+        assert_eq!(innermost(&map, address, end).map(|(k, _)| *k), Some((big, 1)));
+        let found = c.stamp(address, 64, true).unwrap();
+        // 70 small buffers inside it, in other scopes, none holding the ask.
+        let mut voided = None;
+        for i in 0..70u64 {
+            insert(&mut map, &c, true, 100 + i as usize, scope(101) + i * MIB, 4096);
+            if voided.is_none() && c.stamp(address, 64, true).unwrap() != found {
+                voided = Some(i);
+            }
+        }
+        // The lookup no longer reaches the big buffer; what was found of it
+        // went with the first of them.
+        assert_eq!(innermost(&map, address, end).map(|(k, _)| *k), None, "past the lookup's 64");
+        assert_eq!(voided, Some(0));
+        // Asks before the new buffers' starts hold.
+        let before = c.stamp(scope(100) + MIB, 64, true).unwrap();
+        insert(&mut map, &c, true, 999, scope(104), 4096);
+        assert_eq!(before, c.stamp(scope(100) + MIB, 64, true).unwrap());
+        // So do asks in another buffer.
+        insert(&mut map, &c, true, 2, scope(300), MIB);
+        let other = c.stamp(scope(300) + 4096, 64, true).unwrap();
+        insert(&mut map, &c, true, 1000, scope(105), 4096);
+        assert_eq!(other, c.stamp(scope(300) + 4096, 64, true).unwrap());
+    }
+
+    #[test]
+    fn a_buffer_sharing_a_start_comes_between_too() {
+        // The map orders by (start, resource): one at the same start with a
+        // greater resource lies between the first and asks past it.
+        let c = fresh();
+        let mut map = BTreeMap::new();
+        insert(&mut map, &c, true, 1, scope(200), 4 << SCOPE_SHIFT);
+        let found = c.stamp(scope(203), 64, true).unwrap();
+        insert(&mut map, &c, true, 2, scope(200), 4096);
+        assert_ne!(found, c.stamp(scope(203), 64, true).unwrap());
+    }
+
+    #[test]
     fn too_wide_changes_void_everything_and_too_wide_asks_are_not_kept() {
         let c = fresh();
         let ask = c.stamp(scope(1000), 64, true).unwrap();
@@ -6273,10 +6318,26 @@ fn insert(map: &mut BTreeMap<(u64, usize), Entry>, changes: &Changes, scoped: bo
     let end = start + len;
     // Registered again under the same key: what asks found of the one it
     // replaces changes too.
-    let was = map.get(&(start, resource)).map_or(end, |e| e.end.max(end));
+    let mut was = map.get(&(start, resource)).map_or(end, |e| e.end.max(end));
+    // And the buffers before it in the map that hold its start: the lookup
+    // searches only the 64 that start at or below an ask ([`innermost`]),
+    // so one more between such a buffer and an ask past this start may put
+    // the buffer out of its reach, where a thread remembers it still. An
+    // ask can be answered by a buffer only with 63 or fewer between them,
+    // and any one registered between them first counts the buffer's range
+    // past it; so the buffer is among the 63 before that one, here among
+    // 128. (With one count for all, the change above counts for all.)
+    if scoped {
+        let held = map.range(..(start, resource)).rev().take(INNER_REACH).filter(|(_, e)| e.end > start);
+        was = held.fold(was, |was, (_, e)| was.max(e.end));
+    }
     changes.changed(start, was, scoped);
     map.insert((start, resource), Entry { end, shadow: None });
 }
+
+/// How far back [`insert`] looks for buffers holding a new one's start:
+/// more than the 64 the lookup searches.
+const INNER_REACH: usize = 128;
 
 /// [`unregister`] in `map`, counted in `changes`.
 fn remove(map: &mut BTreeMap<(u64, usize), Entry>, changes: &Changes, scoped: bool, resource: usize, start: u64) {
