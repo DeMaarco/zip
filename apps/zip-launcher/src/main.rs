@@ -81,39 +81,76 @@ const FAST_VARS: [(&str, &str); 2] = [("ZIP_INPLACE", "1"), ("ZIP_TEXTURE_STAGE_
 /// The most the ambient bounds go to in the window (multiples of the light
 /// around; 0: the title's own).
 const AMBIENT_BOUND_MAX: f32 = 8.0;
-/// FSR 1080p: the output size, and the render scales FidelityFX is given:
+/// The render scales FidelityFX is given at any output (`ZIP_FFX_SCALE`):
 /// Quality is its Series S constant (on Series X it multiplies by 1.0),
-/// Balanced is AMD's 1/1.7.
-const FSR_1080P_OUTPUT: &str = "1920x1080";
-const FSR_1080P_SCALE: &str = "0.6666667";
-const FSR_1080P_BALANCED_SCALE: &str = "0.5882353";
+/// Balanced is AMD's 1/1.7. Not Performance's 0.5: through this path, at
+/// 0.5 on Series S, FidelityFX's jitter phase count came back 0 and the
+/// title divided by it (run res-6); `zip` takes 0.5 to 1.0 only, so not
+/// Ultra Performance's 1/3 either.
+const FFX_QUALITY_SCALE: &str = "0.6666667";
+const FFX_BALANCED_SCALE: &str = "0.5882353";
+/// The output the 4K presets (`ZIP_FSR_4K`, Series X) are made for: there
+/// Performance works too.
+const FSR_4K_OUTPUT: &str = "3840x2160";
+/// The combinations of FSR tried in a run: the 4K presets on Series X, and
+/// Quality at 1080p on Series S (the title's own FidelityFX scale).
+const FSR_TRIED_SERIES_S_OUTPUT: &str = "1920x1080";
 
-/// FSR 1080p's render scale.
+/// FSR's quality level: how much smaller than the output it renders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum FsrMode {
-    /// 2/3: 1280x720 to 1080p, the title's own on Series S.
-    Quality,
-    /// 1/1.7: about 1129x635 to 1080p (`ZIP_FFX_SCALE`; not tried yet).
+enum FsrQuality {
+    /// 1/1.5.
     #[default]
+    Quality,
+    /// 1/1.7.
     Balanced,
+    /// 1/2: only through the 4K presets.
+    Performance,
+    /// 1/3: not in `zip` yet (neither its 4K presets nor `ZIP_FFX_SCALE`).
+    UltraPerformance,
 }
 
-impl FsrMode {
-    const ALL: [Self; 2] = [Self::Quality, Self::Balanced];
+impl FsrQuality {
+    const ALL: [Self; 4] = [Self::Quality, Self::Balanced, Self::Performance, Self::UltraPerformance];
 
-    /// `ZIP_FFX_SCALE`'s value.
-    fn scale(self) -> &'static str {
+    /// `ZIP_FSR_4K`'s value for it; `None`: no 4K preset.
+    fn preset_4k(self) -> Option<&'static str> {
         match self {
-            Self::Quality => FSR_1080P_SCALE,
-            Self::Balanced => FSR_1080P_BALANCED_SCALE,
+            Self::Quality => Some("quality"),
+            Self::Balanced => Some("balanced"),
+            Self::Performance => Some("performance"),
+            Self::UltraPerformance => None,
+        }
+    }
+
+    /// `ZIP_FFX_SCALE`'s value for it at any output; `None`: not safe there.
+    fn ffx_scale(self) -> Option<&'static str> {
+        match self {
+            Self::Quality => Some(FFX_QUALITY_SCALE),
+            Self::Balanced => Some(FFX_BALANCED_SCALE),
+            Self::Performance | Self::UltraPerformance => None,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Quality => "Calidad (1280x720 a 1920x1080)",
-            Self::Balanced => "Equilibrado (≈1129x635 a 1920x1080)",
+            Self::Quality => "Calidad (67 %)",
+            Self::Balanced => "Equilibrado (59 %)",
+            Self::Performance => "Rendimiento (50 %)",
+            Self::UltraPerformance => "Ultra rendimiento (33 %)",
+        }
+    }
+
+    /// Why it cannot be picked, if so.
+    fn unavailable(self, at_4k_on_series_x: bool) -> Option<&'static str> {
+        match self {
+            Self::Quality | Self::Balanced => None,
+            Self::Performance if at_4k_on_series_x => None,
+            Self::Performance => Some(
+                "Solo a 3840x2160 en modo Series X: con otra salida la escala 0.5 cerró el juego.",
+            ),
+            Self::UltraPerformance => Some("zip todavía no admite la escala 1/3."),
         }
     }
 }
@@ -175,126 +212,114 @@ impl Unimplemented {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum Fsr {
-    #[default]
-    Off,
-    Quality,
-    Balanced,
-    Performance,
-    /// The title's own FidelityFX path at 1080p, served by the PC upscaler
-    /// (`ZIP_FSR_PC`), with FidelityFX picked (`ZIP_UPSCALER=7`).
-    #[serde(rename = "1080p")]
-    Fsr1080p,
-}
-
-impl Fsr {
-    const ALL: [Self; 5] = [
-        Self::Off,
-        Self::Fsr1080p,
-        Self::Quality,
-        Self::Balanced,
-        Self::Performance,
-    ];
-
-    /// `ZIP_FSR_4K`'s value; `None` when off or not a 4K preset.
-    fn value(self) -> Option<&'static str> {
-        match self {
-            Self::Off | Self::Fsr1080p => None,
-            Self::Quality => Some("quality"),
-            Self::Balanced => Some("balanced"),
-            Self::Performance => Some("performance"),
-        }
-    }
-
-    /// The output it fixes, if any.
-    fn output(self) -> Option<&'static str> {
-        match self {
-            Self::Off => None,
-            Self::Fsr1080p => Some(FSR_1080P_OUTPUT),
-            Self::Quality | Self::Balanced | Self::Performance => Some("3840x2160"),
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Desactivado",
-            Self::Fsr1080p => "1080p (FidelityFX del juego a 1920x1080)",
-            Self::Quality => "4K Calidad (2560x1440 a 4K)",
-            Self::Balanced => "4K Equilibrado (2258x1270 a 4K)",
-            Self::Performance => "4K Rendimiento (1920x1080 a 4K)",
-        }
-    }
-}
-
-/// Which PC upscaler serves the title's FidelityFX (`ZIP_FSR_VERSION`). The
-/// title asks for its FSR 3.1 whatever its menu says; `zip` serves it with
-/// FSR 4.1.2 wherever the card's driver offers it, else with the newest 3.1
-/// it has (`zip_hle`'s `fidelityfx::choose`).
+/// Which PC upscaler serves the title's FidelityFX, if any. The title asks
+/// for its FSR 3.1 whatever its menu says; `zip` serves it with FSR 4.1.2
+/// wherever the card's driver offers it, else with the newest 3.1 it has
+/// (`zip_hle`'s `fidelityfx::choose`), or 3.1 when asked
+/// (`ZIP_FSR_VERSION=3`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum FsrVersion {
-    /// 4.1.2 where offered, else 3.1 (`ZIP_FSR_VERSION` unset).
+    /// No PC upscaler: the title's own.
     #[default]
-    Auto,
-    /// 3.1 even where 4 is offered (`ZIP_FSR_VERSION=3`): the one every
-    /// D3D12 card has, and no machine learning.
+    Off,
+    /// 4.1.2 where offered, else 3.1 (`ZIP_FSR_VERSION` unset).
+    Fsr4,
+    /// 3.1 even where 4 is offered: the one every D3D12 card has, and no
+    /// machine learning.
     Fsr3,
 }
 
 impl FsrVersion {
-    const ALL: [Self; 2] = [Self::Auto, Self::Fsr3];
+    const ALL: [Self; 3] = [Self::Off, Self::Fsr4, Self::Fsr3];
+
+    fn on(self) -> bool {
+        self != Self::Off
+    }
 
     /// `ZIP_FSR_VERSION`'s value; `None`: unset.
     fn value(self) -> Option<&'static str> {
         match self {
-            Self::Auto => None,
+            Self::Off | Self::Fsr4 => None,
             Self::Fsr3 => Some("3"),
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Automática (FSR 4.1.2 si la tarjeta lo admite, si no 3.1)",
+            Self::Off => "No usar",
+            Self::Fsr4 => "FSR 4 (si la tarjeta no lo admite, FSR 3.1)",
             Self::Fsr3 => "FSR 3.1",
         }
     }
 }
 
-/// AMD frame generation on the upscaled frames (`ZIP_FIDELITYFX_FRAMEGEN`);
-/// it needs the PC upscaler serving the title's, so an FSR option.
+/// Which AMD frame generation goes on the upscaled frames
+/// (`ZIP_FIDELITYFX_FRAMEGEN`); it needs FSR.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum FrameGen {
-    #[default]
-    Off,
+enum FrameGenVersion {
     /// Mode 1: FSR 3 frame generation (analytical).
+    #[default]
     Fsr3,
     /// Mode 4: FSR 4.0.2 (ML) with the title's camera; where the driver
     /// does not offer it for the card, `zip` falls back to FSR 3.
     Fsr4,
 }
 
-impl FrameGen {
-    const ALL: [Self; 3] = [Self::Off, Self::Fsr3, Self::Fsr4];
+impl FrameGenVersion {
+    const ALL: [Self; 2] = [Self::Fsr3, Self::Fsr4];
 
-    /// `ZIP_FIDELITYFX_FRAMEGEN`'s value; `None` when off.
-    fn value(self) -> Option<&'static str> {
+    /// `ZIP_FIDELITYFX_FRAMEGEN`'s value.
+    fn value(self) -> &'static str {
         match self {
-            Self::Off => None,
-            Self::Fsr3 => Some("1"),
-            Self::Fsr4 => Some("4"),
+            Self::Fsr3 => "1",
+            Self::Fsr4 => "4",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Off => "Desactivado",
             Self::Fsr3 => "FSR 3",
             Self::Fsr4 => "FSR 4 (ML, experimental; si la tarjeta no lo admite, FSR 3)",
         }
     }
+}
+
+/// A `zip-launcher.toml` from before the separate FSR choices (one `fsr`
+/// option that fixed the output: off, `1080p` with `fsr_mode`, or a 4K
+/// preset; `fsr_version` auto or 3; `frame_gen` off, 3 or 4) in the new
+/// keys, so the choices made then are kept.
+fn migrate_settings(table: &mut toml::Table) {
+    let text = |table: &toml::Table, key: &str| table.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+    if let Some(old) = text(table, "frame_gen") {
+        table.insert("frame_gen".into(), toml::Value::Boolean(old != "off"));
+        if old == "fsr3" || old == "fsr4" {
+            table.insert("frame_gen_version".into(), toml::Value::String(old));
+        }
+    }
+    if text(table, "fsr_version").as_deref() == Some("auto") {
+        table.insert("fsr_version".into(), toml::Value::String("fsr4".into()));
+    }
+    let Some(old) = text(table, "fsr") else {
+        return;
+    };
+    let mode = text(table, "fsr_mode");
+    table.remove("fsr");
+    table.remove("fsr_mode");
+    let (output, quality) = match old.as_str() {
+        "1080p" => ("1920x1080", mode.unwrap_or_else(|| "balanced".into())),
+        "quality" | "balanced" | "performance" => (FSR_4K_OUTPUT, old.clone()),
+        _ => {
+            table.insert("fsr_version".into(), toml::Value::String("off".into()));
+            return;
+        }
+    };
+    if !table.contains_key("fsr_version") {
+        table.insert("fsr_version".into(), toml::Value::String("fsr4".into()));
+    }
+    table.insert("output".into(), toml::Value::String(output.into()));
+    table.insert("fsr_quality".into(), toml::Value::String(quality));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,14 +410,15 @@ struct Settings {
     /// `--execute`: start the title (else stop after binding it).
     execute: bool,
     /// `ZIP_OUTPUT`, one of [`MODES`]; empty: the title's own setting.
+    /// With FSR too (3840x2160 on Series X: its 4K presets).
     output: String,
-    fsr: Fsr,
-    /// FSR 1080p's render scale.
-    fsr_mode: FsrMode,
-    /// Which PC upscaler serves the title's, with an FSR option only.
+    /// The PC upscaler; off: the title's own.
     fsr_version: FsrVersion,
-    /// Frame generation, with an FSR option only.
-    frame_gen: FrameGen,
+    /// FSR's quality level, with FSR only.
+    fsr_quality: FsrQuality,
+    /// Frame generation, with FSR only.
+    frame_gen: bool,
+    frame_gen_version: FrameGenVersion,
     /// `ZIP_LOG_FILE=<root>\logs\run.log` (crash reports then go to
     /// `logs\run-crashes.log`); the log of the run before is kept
     /// ([`keep_last_log`]).
@@ -443,10 +469,10 @@ impl Default for Settings {
             unimplemented: Unimplemented::default(),
             execute: true,
             output: String::new(),
-            fsr: Fsr::default(),
-            fsr_mode: FsrMode::default(),
             fsr_version: FsrVersion::default(),
-            frame_gen: FrameGen::default(),
+            fsr_quality: FsrQuality::default(),
+            frame_gen: false,
+            frame_gen_version: FrameGenVersion::default(),
             run_log: true,
             log_level: LogLevel::default(),
             stats_panel: true,
@@ -470,7 +496,7 @@ impl Default for Settings {
 impl Settings {
     fn load(file: &Path) -> (Self, Option<String>) {
         match std::fs::read_to_string(file) {
-            Ok(text) => match toml::from_str(&text) {
+            Ok(text) => match Self::parse(&text) {
                 Ok(settings) => (settings, None),
                 Err(e) => (
                     Self::default(),
@@ -479,6 +505,14 @@ impl Settings {
             },
             Err(_) => (Self::default(), None),
         }
+    }
+
+    /// The options in `text`, one from before the separate FSR choices too
+    /// ([`migrate_settings`]).
+    fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut table: toml::Table = toml::from_str(text)?;
+        migrate_settings(&mut table);
+        Ok(toml::from_str(&toml::to_string(&table)?)?)
     }
 
     fn save(&self, file: &Path) -> anyhow::Result<()> {
@@ -634,9 +668,9 @@ impl Launcher {
         } else if !Path::new(s.game_exe.trim()).is_file() {
             problems.push("El ejecutable del juego no existe.".into());
         }
-        if s.fsr != Fsr::Off {
-            if s.fsr.value().is_some() && s.console != Console::SeriesX {
-                problems.push("FSR 4K solo funciona en modo Series X (en Series S usa FSR 1080p).".into());
+        if s.fsr_version.on() {
+            if let Some(why) = s.fsr_quality.unavailable(self.at_4k_on_series_x()) {
+                problems.push(format!("FSR {}: {why}", s.fsr_quality.label()));
             }
             if !self.project_fidelityfx().join(FIDELITYFX_DLL).is_file() {
                 problems.push(format!(
@@ -645,11 +679,8 @@ impl Launcher {
                 ));
             }
         }
-        // (Without FSR it is not applied: its selector is greyed out.)
-        if s.frame_gen != FrameGen::Off
-            && s.fsr != Fsr::Off
-            && !self.project_fidelityfx().join(FRAMEGEN_DLL).is_file()
-        {
+        // (Without FSR it is not applied: its switch is greyed out.)
+        if s.frame_gen && s.fsr_version.on() && !self.project_fidelityfx().join(FRAMEGEN_DLL).is_file() {
             problems.push(format!(
                 "Frame Generation necesita {FRAMEGEN_DLL}: ejecuta `cargo xtask fidelityfx` \
                  (la deja en la carpeta fidelityfx del proyecto)."
@@ -662,7 +693,7 @@ impl Launcher {
     fn warnings(&self) -> Vec<String> {
         let s = &self.settings;
         let mut warnings = Vec::new();
-        if s.fsr == Fsr::Off
+        if !s.fsr_version.on()
             && s.console == Console::SeriesS
             && !s.output.is_empty()
             && s.output != "1920x1080"
@@ -673,17 +704,15 @@ impl Launcher {
                     .into(),
             );
         }
-        if s.fsr == Fsr::Fsr1080p && s.fsr_mode == FsrMode::Balanced {
+        let tried = self.fsr_4k_preset().is_some()
+            || (s.console == Console::SeriesS
+                && s.output == FSR_TRIED_SERIES_S_OUTPUT
+                && s.fsr_quality == FsrQuality::Quality);
+        if s.fsr_version.on() && s.fsr_quality.unavailable(self.at_4k_on_series_x()).is_none() && !tried {
             warnings.push(
-                "FSR 1080p Equilibrado cambia la escala de FidelityFX del juego (ZIP_FFX_SCALE=0.588): \
-                 sin probar todavía. Con 0.5 el juego se cerró a los 49 s (división por cero); \
-                 si se cierra, vuelve a Calidad."
-                    .into(),
-            );
-        } else if s.fsr == Fsr::Fsr1080p && s.console == Console::SeriesX {
-            warnings.push(
-                "FSR 1080p en Series X cambia la escala de FidelityFX del juego (ZIP_FFX_SCALE): \
-                 sin probar todavía. En Series S esa escala ya es la del juego."
+                "Esta combinación de resolución, consola y nivel de FSR no se ha probado todavía. \
+                 Probado: 3840x2160 en Series X, o 1920x1080 en Calidad en Series S. \
+                 Si el juego se cierra, vuelve a una de esas."
                     .into(),
             );
         }
@@ -697,6 +726,22 @@ impl Launcher {
             );
         }
         warnings
+    }
+
+    /// The output is 4K and the console Series X: FSR goes through its 4K
+    /// presets (`ZIP_FSR_4K`), where Performance works too.
+    fn at_4k_on_series_x(&self) -> bool {
+        self.settings.console == Console::SeriesX && self.settings.output == FSR_4K_OUTPUT
+    }
+
+    /// `ZIP_FSR_4K`'s value, when FSR goes through the 4K presets.
+    fn fsr_4k_preset(&self) -> Option<&'static str> {
+        let s = &self.settings;
+        if s.fsr_version.on() && self.at_4k_on_series_x() {
+            s.fsr_quality.preset_4k()
+        } else {
+            None
+        }
     }
 
     /// `zip`'s arguments for the run.
@@ -726,32 +771,34 @@ impl Launcher {
     fn run_env(&self) -> Vec<(&'static str, String)> {
         let s = &self.settings;
         let mut env = Vec::new();
-        match s.fsr {
-            // (With FSR 4K the output is 4K and `ZIP_OUTPUT` is not applied.)
-            Fsr::Quality | Fsr::Balanced | Fsr::Performance => {
-                env.extend(s.fsr.value().map(|preset| ("ZIP_FSR_4K", preset.to_owned())));
+        if !s.fsr_version.on() {
+            if !s.output.is_empty() {
+                env.push(("ZIP_OUTPUT", s.output.clone()));
             }
-            Fsr::Fsr1080p => {
-                env.push(("ZIP_FSR_PC", "1".to_owned()));
-                env.push(("ZIP_UPSCALER", "7".to_owned()));
-                env.push(("ZIP_OUTPUT", FSR_1080P_OUTPUT.to_owned()));
-                // (On Series S Quality's 2/3 is the title's own: left alone.)
-                if s.console == Console::SeriesX || s.fsr_mode != FsrMode::Quality {
-                    env.push(("ZIP_FFX_SCALE", s.fsr_mode.scale().to_owned()));
-                }
+        } else if let Some(preset) = self.fsr_4k_preset() {
+            // (The 4K presets set the output themselves.)
+            env.push(("ZIP_FSR_4K", preset.to_owned()));
+        } else {
+            // The title's FidelityFX, served by the PC upscaler, at the
+            // output chosen.
+            env.push(("ZIP_FSR_PC", "1".to_owned()));
+            env.push(("ZIP_UPSCALER", "7".to_owned()));
+            if !s.output.is_empty() {
+                env.push(("ZIP_OUTPUT", s.output.clone()));
             }
-            Fsr::Off if !s.output.is_empty() => env.push(("ZIP_OUTPUT", s.output.clone())),
-            Fsr::Off => {}
+            // (On Series S Quality's 2/3 is the title's own: left alone. A
+            // level with no safe scale here does not start: `problems`.)
+            if let Some(scale) = s.fsr_quality.ffx_scale()
+                && !(s.console == Console::SeriesS && s.fsr_quality == FsrQuality::Quality)
+            {
+                env.push(("ZIP_FFX_SCALE", scale.to_owned()));
+            }
         }
-        if s.fsr != Fsr::Off
-            && let Some(version) = s.fsr_version.value()
-        {
+        if let Some(version) = s.fsr_version.value() {
             env.push(("ZIP_FSR_VERSION", version.to_owned()));
         }
-        if s.fsr != Fsr::Off
-            && let Some(mode) = s.frame_gen.value()
-        {
-            env.push(("ZIP_FIDELITYFX_FRAMEGEN", mode.to_owned()));
+        if s.fsr_version.on() && s.frame_gen {
+            env.push(("ZIP_FIDELITYFX_FRAMEGEN", s.frame_gen_version.value().to_owned()));
         }
         if s.run_log {
             env.push((
@@ -951,10 +998,8 @@ impl Launcher {
 
     fn options(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
-        egui::Grid::new("options")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
+        section(ui, "Juego", |ui| {
+            options_grid(ui, "game", |ui| {
                 ui.label("Ejecutable del juego");
                 ui.horizontal(|ui| {
                     if ui.button("Examinar…").clicked() {
@@ -984,102 +1029,169 @@ impl Launcher {
                     });
                 ui.end_row();
 
-                ui.label("Resolución de salida");
-                ui.add_enabled_ui(s.fsr == Fsr::Off, |ui| {
-                    let fixed = s.fsr.output().map(|o| format!("{o} (la fija FSR)"));
-                    let shown = match &fixed {
-                        Some(fixed) => fixed.as_str(),
-                        None if s.output.is_empty() => "La del juego",
-                        None => s.output.as_str(),
-                    };
-                    egui::ComboBox::from_id_salt("output")
-                        .selected_text(shown.to_owned())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut s.output, String::new(), "La del juego");
-                            for mode in MODES {
-                                ui.selectable_value(&mut s.output, mode.to_owned(), mode);
-                            }
-                        });
-                });
+                ui.label("Argumentos del juego");
+                ui.add(
+                    egui::TextEdit::singleline(&mut s.title_args)
+                        .hint_text("separados por espacios")
+                        .desired_width(f32::INFINITY),
+                );
                 ui.end_row();
 
-                ui.label("FSR (upscaler de PC)");
-                egui::ComboBox::from_id_salt("fsr")
-                    .selected_text(s.fsr.label())
+                ui.label("Arranque");
+                ui.checkbox(
+                    &mut s.execute,
+                    "Arrancar el juego (--execute); sin esto solo lo prepara",
+                );
+                ui.end_row();
+            });
+        });
+
+        let at_4k_on_series_x = s.console == Console::SeriesX && s.output == FSR_4K_OUTPUT;
+        section(ui, "Imagen", |ui| {
+            options_grid(ui, "image", |ui| {
+                ui.label("Resolución de salida");
+                let shown = if s.output.is_empty() { "La del juego" } else { s.output.as_str() };
+                egui::ComboBox::from_id_salt("output")
+                    .selected_text(shown.to_owned())
                     .show_ui(ui, |ui| {
-                        for f in Fsr::ALL {
-                            ui.selectable_value(&mut s.fsr, f, f.label());
+                        ui.selectable_value(&mut s.output, String::new(), "La del juego");
+                        for mode in MODES {
+                            ui.selectable_value(&mut s.output, mode.to_owned(), mode);
                         }
                     });
                 ui.end_row();
 
-                ui.label("Calidad de FSR 1080p");
-                ui.add_enabled_ui(s.fsr == Fsr::Fsr1080p, |ui| {
-                    egui::ComboBox::from_id_salt("fsr_mode")
-                        .selected_text(s.fsr_mode.label())
-                        .show_ui(ui, |ui| {
-                            for m in FsrMode::ALL {
-                                ui.selectable_value(&mut s.fsr_mode, m, m.label());
-                            }
-                        });
-                })
-                .response
-                .on_disabled_hover_text("Solo con FSR 1080p (los modos 4K llevan su calidad en el nombre).");
+                ui.label("FSR");
+                egui::ComboBox::from_id_salt("fsr_version")
+                    .selected_text(s.fsr_version.label())
+                    .show_ui(ui, |ui| {
+                        for v in FsrVersion::ALL {
+                            ui.selectable_value(&mut s.fsr_version, v, v.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "El juego pide su FSR 3.1 diga lo que diga su menú, y zip lo sirve con el FSR 4.1.2 \
+                         del PC si la tarjeta lo admite. FSR 3.1 no usa aprendizaje automático y funciona \
+                         en cualquier tarjeta D3D12 (ZIP_FSR_VERSION=3). El panel F3 dice cuál se está usando.",
+                    );
                 ui.end_row();
 
-                ui.label("Versión de FSR");
-                ui.add_enabled_ui(s.fsr != Fsr::Off, |ui| {
-                    let shown = if s.fsr == Fsr::Off {
-                        "Necesita FSR (1080p o 4K)"
-                    } else {
-                        s.fsr_version.label()
-                    };
-                    egui::ComboBox::from_id_salt("fsr_version")
-                        .selected_text(shown)
+                ui.label("Nivel de FSR");
+                ui.add_enabled_ui(s.fsr_version.on(), |ui| {
+                    egui::ComboBox::from_id_salt("fsr_quality")
+                        .selected_text(s.fsr_quality.label())
                         .show_ui(ui, |ui| {
-                            for v in FsrVersion::ALL {
-                                ui.selectable_value(&mut s.fsr_version, v, v.label());
+                            for q in FsrQuality::ALL {
+                                let why = q.unavailable(at_4k_on_series_x);
+                                let item = ui.add_enabled(
+                                    why.is_none(),
+                                    egui::Button::selectable(s.fsr_quality == q, q.label()),
+                                );
+                                if let Some(why) = why {
+                                    item.on_disabled_hover_text(why);
+                                } else if item.clicked() {
+                                    s.fsr_quality = q;
+                                }
                             }
                         });
                 })
                 .response
-                .on_hover_text(
-                    "El juego pide su FSR 3.1 diga lo que diga su menú, y zip lo sirve con el FSR 4.1.2 \
-                     del PC si la tarjeta lo admite. FSR 3.1 no usa aprendizaje automático y funciona \
-                     en cualquier tarjeta D3D12; su imagen es distinta de la de FSR 4 (ZIP_FSR_VERSION=3). \
-                     El panel F3 dice cuál se está usando.",
-                );
+                .on_disabled_hover_text("Necesita FSR.");
+                ui.end_row();
+
+                ui.label("Versión de Frame Generation");
+                ui.add_enabled_ui(s.fsr_version.on(), |ui| {
+                    egui::ComboBox::from_id_salt("frame_gen_version")
+                        .selected_text(s.frame_gen_version.label())
+                        .show_ui(ui, |ui| {
+                            for g in FrameGenVersion::ALL {
+                                ui.selectable_value(&mut s.frame_gen_version, g, g.label());
+                            }
+                        });
+                })
+                .response
+                .on_disabled_hover_text("Necesita FSR.");
                 ui.end_row();
 
                 ui.label("Frame Generation");
-                ui.add_enabled_ui(s.fsr != Fsr::Off, |ui| {
-                    let shown = if s.fsr == Fsr::Off {
-                        "Necesita FSR (1080p o 4K)"
-                    } else {
-                        s.frame_gen.label()
-                    };
-                    egui::ComboBox::from_id_salt("frame_gen")
-                        .selected_text(shown)
-                        .show_ui(ui, |ui| {
-                            for g in FrameGen::ALL {
-                                ui.selectable_value(&mut s.frame_gen, g, g.label());
-                            }
-                        });
+                ui.add_enabled_ui(s.fsr_version.on(), |ui| {
+                    ui.checkbox(&mut s.frame_gen, "Activar");
                 })
                 .response
                 .on_hover_text(
                     "Inserta un fotograma generado entre cada dos escalados por FSR \
                      (AMD FidelityFX Frame Generation).",
-                );
+                )
+                .on_disabled_hover_text("Necesita FSR.");
                 ui.end_row();
+            });
+        });
 
-                ui.label("Luz indirecta");
-                ui.checkbox(&mut s.ambient, "Estimarla (ZIP_AMBIENT=1)").on_hover_text(
+        section(ui, "Ventana y controles", |ui| {
+            options_grid(ui, "window", |ui| {
+                    ui.label("Límite de fotogramas");
+                    egui::ComboBox::from_id_salt("frame_cap")
+                        .selected_text(s.frame_cap.label())
+                        .show_ui(ui, |ui| {
+                            for c in FrameCap::ALL {
+                                ui.selectable_value(&mut s.frame_cap, c, c.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "El ritmo al que zip empieza cada fotograma, y la tasa que se le da al juego en \
+                             lugar de la suya (ZIP_FRAME_INTERVAL_MS). «La del juego» no cambia nada.",
+                        );
+                    ui.end_row();
+
+                    ui.label("Ventana");
+                    ui.checkbox(&mut s.borderless, "Sin bordes a pantalla completa (ZIP_WINDOW_MODE=borderless)")
+                        .on_hover_text(
+                            "La ventana del juego cubre su monitor sin marco desde el inicio. F11 o Alt+Enter \
+                             cambian entre ventana y sin bordes en cualquier momento.",
+                        );
+                    ui.end_row();
+
+                    ui.label("Teclado y ratón");
+                    ui.checkbox(&mut s.kbm_pc, "Controles de PC (ZIP_KBM_PC=1)").on_hover_text(
+                        "W/A/S/D mueven, el ratón mira (F2 o ` lo captura; Esc lo suelta), clic izquierdo y \
+                         derecho son los gatillos, Espacio salta, Mayús corre y F sube o baja del vehículo. \
+                         Sin esto el teclado usa la tabla de siempre.",
+                    );
+                    ui.end_row();
+
+                    ui.label("Sensibilidad del ratón");
+                    ui.add_enabled_ui(s.kbm_pc, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut s.mouse_sens)
+                                    .range(0.1..=MOUSE_SENS_MAX)
+                                    .speed(0.05)
+                                    .fixed_decimals(2),
+                            )
+                            .on_hover_text("Multiplica el giro de la cámara con el ratón (ZIP_MOUSE_SENS; 2 por defecto).");
+                            ui.checkbox(&mut s.mouse_invert_y, "Invertir eje Y (ZIP_MOUSE_INVERT_Y=1)");
+                        });
+                    })
+                    .response
+                    .on_disabled_hover_text("Necesita «Controles de PC».");
+                    ui.end_row();
+            });
+        });
+
+        section(
+            ui,
+            "Luz indirecta",
+            |ui| {
+                options_grid(ui, "ambient", |ui| {
+                    ui.label("Activar");
+                    ui.checkbox(&mut s.ambient, "Estimarla (ZIP_AMBIENT=1)").on_hover_text(
                     "Sin ray tracing los rayos del juego no encuentran nada: los interiores quedan \
                      negros y el aire solo lleva la luz del cielo (un velo marrón al atardecer). \
                      Esto la estima a partir de lo que se ve en pantalla.",
                 );
-                ui.end_row();
+                    ui.end_row();
 
                 let bounds = [
                     (
@@ -1094,106 +1206,61 @@ impl Launcher {
                         "Lo más que trae un reflejo que no encontró nada, en múltiplos de la luz \
                          de alrededor (ZIP_AMBIENT_REFLECT): sin rayos, el cielo se refleja a \
                          plena fuerza en ojos y superficies mojadas incluso a la sombra. 0: lo del juego.",
-                    ),
-                ];
-                for (label, value, hint) in bounds {
-                    ui.label(label);
-                    ui.add_enabled_ui(s.ambient, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(value)
-                                    .range(0.0..=AMBIENT_BOUND_MAX)
-                                    .speed(0.05)
-                                    .fixed_decimals(2),
-                            );
-                            ui.weak(if *value < 0.005 { "lo del juego" } else { "× la luz de alrededor" });
+                        ),
+                    ];
+                    for (label, value, hint) in bounds {
+                        ui.label(label);
+                        ui.add_enabled_ui(s.ambient, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(value)
+                                        .range(0.0..=AMBIENT_BOUND_MAX)
+                                        .speed(0.05)
+                                        .fixed_decimals(2),
+                                );
+                                ui.weak(if *value < 0.005 {
+                                    "lo del juego"
+                                } else {
+                                    "× la luz de alrededor"
+                                });
+                            });
+                        })
+                        .response
+                        .on_hover_text(hint)
+                        .on_disabled_hover_text("Necesita «Luz indirecta: estimarla».");
+                        ui.end_row();
+                    }
+                });
+            },
+        );
+
+        section(
+            ui,
+            "Registro y diagnóstico",
+            |ui| {
+                options_grid(ui, "diagnostics", |ui| {
+                    ui.label("Funciones sin implementar");
+                    egui::ComboBox::from_id_salt("unimplemented")
+                        .selected_text(s.unimplemented.label())
+                        .show_ui(ui, |ui| {
+                            for u in Unimplemented::ALL {
+                                ui.selectable_value(&mut s.unimplemented, u, u.label());
+                            }
                         });
-                    })
-                    .response
-                    .on_hover_text(hint)
-                    .on_disabled_hover_text("Necesita «Luz indirecta: estimarla».");
                     ui.end_row();
-                }
 
-                ui.label("Límite de fotogramas");
-                egui::ComboBox::from_id_salt("frame_cap")
-                    .selected_text(s.frame_cap.label())
-                    .show_ui(ui, |ui| {
-                        for c in FrameCap::ALL {
-                            ui.selectable_value(&mut s.frame_cap, c, c.label());
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "El ritmo al que zip empieza cada fotograma, y la tasa que se le da al juego en \
-                         lugar de la suya (ZIP_FRAME_INTERVAL_MS). «La del juego» no cambia nada.",
-                    );
-                ui.end_row();
+                    ui.label("Nivel del log");
+                    egui::ComboBox::from_id_salt("log_level")
+                        .selected_text(s.log_level.label())
+                        .show_ui(ui, |ui| {
+                            for l in LogLevel::ALL {
+                                ui.selectable_value(&mut s.log_level, l, l.label());
+                            }
+                        });
+                    ui.end_row();
 
-                ui.label("Ventana");
-                ui.checkbox(&mut s.borderless, "Sin bordes a pantalla completa (ZIP_WINDOW_MODE=borderless)")
-                    .on_hover_text(
-                        "La ventana del juego cubre su monitor sin marco desde el inicio. F11 o Alt+Enter \
-                         cambian entre ventana y sin bordes en cualquier momento.",
-                    );
-                ui.end_row();
-
-                ui.label("Teclado y ratón");
-                ui.checkbox(&mut s.kbm_pc, "Controles de PC (ZIP_KBM_PC=1)").on_hover_text(
-                    "W/A/S/D mueven, el ratón mira (F2 o ` lo captura; Esc lo suelta), clic izquierdo y \
-                     derecho son los gatillos, Espacio salta, Mayús corre y F sube o baja del vehículo. \
-                     Sin esto el teclado usa la tabla de siempre.",
-                );
-                ui.end_row();
-
-                ui.label("Sensibilidad del ratón");
-                ui.add_enabled_ui(s.kbm_pc, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut s.mouse_sens)
-                                .range(0.1..=MOUSE_SENS_MAX)
-                                .speed(0.05)
-                                .fixed_decimals(2),
-                        )
-                        .on_hover_text("Multiplica el giro de la cámara con el ratón (ZIP_MOUSE_SENS; 2 por defecto).");
-                        ui.checkbox(&mut s.mouse_invert_y, "Invertir eje Y (ZIP_MOUSE_INVERT_Y=1)");
-                    });
-                })
-                .response
-                .on_disabled_hover_text("Necesita «Controles de PC».");
-                ui.end_row();
-
-                ui.label("Funciones sin implementar");
-                egui::ComboBox::from_id_salt("unimplemented")
-                    .selected_text(s.unimplemented.label())
-                    .show_ui(ui, |ui| {
-                        for u in Unimplemented::ALL {
-                            ui.selectable_value(&mut s.unimplemented, u, u.label());
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Nivel del log");
-                egui::ComboBox::from_id_salt("log_level")
-                    .selected_text(s.log_level.label())
-                    .show_ui(ui, |ui| {
-                        for l in LogLevel::ALL {
-                            ui.selectable_value(&mut s.log_level, l, l.label());
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Argumentos del juego");
-                ui.add(
-                    egui::TextEdit::singleline(&mut s.title_args)
-                        .hint_text("separados por espacios")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.end_row();
-
-                ui.label("");
-                ui.vertical(|ui| {
-                    ui.checkbox(&mut s.execute, "Arrancar el juego (--execute); sin esto solo lo prepara");
+                    ui.label("");
+                    ui.vertical(|ui| {
                     ui.checkbox(&mut s.run_log, "Guardar el log de la ejecución en logs\\run.log")
                         .on_hover_text(
                             "El log de la ejecución anterior se conserva en logs\\run.prev.log: si el \
@@ -1217,6 +1284,18 @@ impl Launcher {
                              su formato. Hasta 4096 archivos por método, de unos KB cada uno. Son datos \
                              del juego: no los subas al repositorio.",
                         );
+                });
+                    ui.end_row();
+                });
+            },
+        );
+
+        section(
+            ui,
+            "Experimental",
+            |ui| {
+                options_grid(ui, "experimental", |ui| {
+                    ui.label("Rendimiento");
                     ui.checkbox(&mut s.fast, "Ajustes de rendimiento experimentales")
                         .on_hover_text(
                             "Activa dos ajustes que otros forks midieron como más rápidos y que aquí \
@@ -1226,84 +1305,128 @@ impl Launcher {
                              Ya no incluye ZIP_WC_NO_BACK, que dejaba texturas en negro. \
                              Pruébalo en una partida aparte y compara el log.",
                         );
+                    ui.end_row();
                 });
-                ui.end_row();
-            });
+            },
+        );
+    }
+
+    /// The secondary buttons of the action bar, in reading order (or the
+    /// other way round for a right-to-left layout).
+    fn tools(&mut self, ui: &mut egui::Ui, right_to_left: bool) {
+        let mut order = [0, 1, 2];
+        if right_to_left {
+            order.reverse();
+        }
+        for which in order {
+            match which {
+                0 => {
+                    if ui
+                        .add_enabled(self.zip_exe().is_some(), egui::Button::new("Comprobar configuración"))
+                        .on_hover_text("Ejecuta zip config y muestra el resultado arriba")
+                        .clicked()
+                    {
+                        self.check_config();
+                    }
+                }
+                1 => {
+                    if ui.button("Carpeta logs").clicked() {
+                        self.open_folder("logs");
+                    }
+                }
+                _ => {
+                    if ui
+                        .button("Carpeta cache")
+                        .on_hover_text("Shaders traducidos, pipelines e imagen preparada del juego")
+                        .clicked()
+                    {
+                        self.open_folder("cache");
+                    }
+                }
+            }
+        }
     }
 
     fn build_picker(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("zip.exe");
-            match self.zip_exe().map(|p| display(p)) {
-                None => {
-                    ui.colored_label(ui.visuals().error_fg_color, "no encontrado");
+            ui.label(egui::RichText::new("zip.exe").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Buscar otra vez")
+                    .on_hover_text("Vuelve a buscar las compilaciones de zip en target\\")
+                    .clicked()
+                {
+                    self.builds = find_zip_builds(&self.root);
                 }
-                Some(current) if self.builds.len() == 1 => {
-                    ui.monospace(current);
+                match self.zip_exe().map(|p| display(p)) {
+                    None => {
+                        ui.colored_label(ui.visuals().error_fg_color, "no encontrado");
+                    }
+                    Some(current) if self.builds.len() == 1 => {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(current).monospace()).truncate(),
+                        );
+                    }
+                    Some(current) => {
+                        let builds: Vec<String> = self.builds.iter().map(|b| display(b)).collect();
+                        egui::ComboBox::from_id_salt("zip_exe")
+                            .selected_text(current)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for b in builds {
+                                    ui.selectable_value(&mut self.settings.zip_exe, b.clone(), b);
+                                }
+                            });
+                    }
                 }
-                Some(current) => {
-                    let builds: Vec<String> = self.builds.iter().map(|b| display(b)).collect();
-                    egui::ComboBox::from_id_salt("zip_exe")
-                        .selected_text(current)
-                        .width(ui.available_width() - 90.0)
-                        .show_ui(ui, |ui| {
-                            for b in builds {
-                                ui.selectable_value(&mut self.settings.zip_exe, b.clone(), b);
-                            }
-                        });
-                }
-            }
-            if ui.button("Buscar otra vez").clicked() {
-                self.builds = find_zip_builds(&self.root);
-            }
+            });
         });
     }
 }
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.label(if self.status.is_empty() {
-                format!("Proyecto: {}", display(&self.root))
-            } else {
-                self.status.clone()
-            });
-            ui.add_space(4.0);
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("Zip");
-                    ui.weak(format!("versión {VERSION}"));
-                });
-                ui.add_space(4.0);
-                self.build_picker(ui);
-                ui.separator();
-                self.options(ui);
-                ui.separator();
+        let problems = self.problems();
+        let warnings = self.warnings();
 
-                let problems = self.problems();
+        // The action bar stays in sight however long the options are.
+        egui::TopBottomPanel::bottom("actions")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .inner_margin(egui::Margin::symmetric(20, 14)),
+            )
+            .show(ctx, |ui| {
                 for p in &problems {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("• {p}"));
+                    note(ui, theme::BAD, p);
                 }
-                for w in self.warnings() {
-                    ui.colored_label(ui.visuals().warn_fg_color, format!("• {w}"));
+                for w in &warnings {
+                    note(ui, theme::WARN, w);
+                }
+                if !problems.is_empty() || !warnings.is_empty() {
+                    ui.add_space(6.0);
                 }
 
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    let start = ui.add_enabled(
-                        problems.is_empty(),
-                        egui::Button::new(egui::RichText::new("▶ Iniciar").strong())
-                            .min_size(egui::vec2(110.0, 30.0)),
-                    );
+                let narrow = ui.available_width() < 660.0;
+                ui.horizontal(|ui| {
+                    let start = ui
+                        .add_enabled(
+                            problems.is_empty(),
+                            egui::Button::new(egui::RichText::new("Iniciar").strong().color(theme::BG))
+                                .fill(theme::TEXT)
+                                .min_size(egui::vec2(110.0, 30.0)),
+                        )
+                        .on_disabled_hover_text("Corrige antes lo que sale en rojo.");
                     if start.clicked() {
                         self.start();
                     }
                     let can_preload = self.zip_exe().is_some() && self.game_dir().is_some();
                     let preload = ui
-                        .add_enabled(can_preload, egui::Button::new("⚡ Precargar shaders y pipelines"))
+                        .add_enabled(
+                            can_preload,
+                            egui::Button::new("Precargar shaders").min_size(egui::vec2(0.0, 30.0)),
+                        )
                         .on_hover_text(
                             "Traduce todos los shaders del juego a la caché (zip shaders) y crea \
                              los pipelines que guardaron otras ejecuciones (zip warm), para que \
@@ -1314,58 +1437,168 @@ impl eframe::App for Launcher {
                     if preload.clicked() {
                         self.preload();
                     }
-                    if ui
-                        .add_enabled(self.zip_exe().is_some(), egui::Button::new("Comprobar configuración"))
-                        .clicked()
-                    {
-                        self.check_config();
-                    }
-                    if ui.button("Abrir carpeta logs").clicked() {
-                        self.open_folder("logs");
-                    }
-                    if ui
-                        .button("Abrir carpeta cache")
-                        .on_hover_text("Shaders traducidos, pipelines e imagen preparada del juego")
-                        .clicked()
-                    {
-                        self.open_folder("cache");
+
+                    if !narrow {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.tools(ui, true);
+                        });
                     }
                 });
+                // (A narrow window puts them on a line of their own instead
+                // of over the preload button.)
+                if narrow {
+                    ui.horizontal(|ui| self.tools(ui, false));
+                }
 
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new("Línea de comandos").show(ui, |ui| {
-                    let mut text = String::new();
-                    for (name, value) in self.run_env() {
-                        text.push_str(&format!("$env:{name} = \"{value}\"\n"));
-                    }
-                    let zip = self.zip_exe().map_or_else(|| "zip.exe".to_owned(), |p| display(p));
-                    text.push_str(&format!("& \"{zip}\""));
-                    for arg in self.run_args() {
-                        text.push(' ');
-                        text.push_str(&quote(&arg));
-                    }
-                    ui.add(
-                        egui::TextEdit::multiline(&mut text.as_str())
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY),
-                    );
-                });
+                ui.add_space(4.0);
+                let (text, color) = if self.status.is_empty() {
+                    (display(&self.root), theme::SOFT)
+                } else if self.status.starts_with("No se pud") {
+                    (self.status.clone(), theme::BAD)
+                } else {
+                    (self.status.clone(), theme::SOFT)
+                };
+                ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).truncate())
+                    .on_hover_text(if self.status.is_empty() { "" } else { self.status.as_str() });
+            });
 
-                if !self.config_output.is_empty() {
-                    egui::CollapsingHeader::new("Resultado de zip config")
-                        .default_open(true)
-                        .show(ui, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(20, 16)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("zip").size(20.0).strong().color(theme::TEXT));
+                        ui.label(egui::RichText::new(VERSION).size(12.0).color(theme::SOFT));
+                    });
+                    ui.add_space(10.0);
+                    self.build_picker(ui);
+
+                    self.options(ui);
+
+                    section(ui, "Avanzado", |ui| {
+                        egui::CollapsingHeader::new("Línea de comandos").show(ui, |ui| {
+                            let mut text = String::new();
+                            for (name, value) in self.run_env() {
+                                text.push_str(&format!("$env:{name} = \"{value}\"\n"));
+                            }
+                            let zip = self.zip_exe().map_or_else(|| "zip.exe".to_owned(), |p| display(p));
+                            text.push_str(&format!("& \"{zip}\""));
+                            for arg in self.run_args() {
+                                text.push(' ');
+                                text.push_str(&quote(&arg));
+                            }
                             ui.add(
-                                egui::TextEdit::multiline(&mut self.config_output.as_str())
+                                egui::TextEdit::multiline(&mut text.as_str())
                                     .font(egui::TextStyle::Monospace)
                                     .desired_width(f32::INFINITY),
                             );
                         });
-                }
+
+                        if !self.config_output.is_empty() {
+                            egui::CollapsingHeader::new("Resultado de zip config")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.config_output.as_str())
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                        }
+                    });
+                });
             });
-        });
         self.save_if_changed();
     }
+}
+
+/// The launcher's colours: neutral greys, colour only for what is wrong.
+mod theme {
+    use eframe::egui::Color32;
+
+    pub const BG: Color32 = Color32::from_rgb(0x17, 0x17, 0x17);
+    pub const FIELD: Color32 = Color32::from_rgb(0x10, 0x10, 0x10);
+    pub const WIDGET: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
+    pub const HOVER: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2d);
+    pub const ACTIVE: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
+    pub const LINE: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
+    pub const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe6, 0xe6);
+    pub const BODY: Color32 = Color32::from_rgb(0xb8, 0xb8, 0xb8);
+    pub const SOFT: Color32 = Color32::from_rgb(0x78, 0x78, 0x78);
+    pub const WARN: Color32 = Color32::from_rgb(0xd9, 0xa8, 0x4e);
+    pub const BAD: Color32 = Color32::from_rgb(0xe5, 0x6b, 0x6b);
+}
+
+/// The dark style, for both of egui's themes (the window is always dark).
+fn apply_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.all_styles_mut(|style| {
+        let v = &mut style.visuals;
+        *v = egui::Visuals::dark();
+        v.panel_fill = theme::BG;
+        v.window_fill = theme::WIDGET;
+        v.extreme_bg_color = theme::FIELD;
+        v.faint_bg_color = theme::BG;
+        v.code_bg_color = theme::FIELD;
+        v.hyperlink_color = theme::TEXT;
+        v.warn_fg_color = theme::WARN;
+        v.error_fg_color = theme::BAD;
+        v.window_stroke = egui::Stroke::new(1.0_f32, theme::LINE);
+        v.window_corner_radius = egui::CornerRadius::same(4);
+        v.menu_corner_radius = egui::CornerRadius::same(4);
+        v.window_shadow = egui::Shadow::NONE;
+        v.popup_shadow = egui::Shadow::NONE;
+        v.selection.bg_fill = theme::ACTIVE;
+        v.selection.stroke = egui::Stroke::new(1.0_f32, theme::TEXT);
+
+        let radius = egui::CornerRadius::same(3);
+        let w = &mut v.widgets;
+        w.noninteractive.bg_fill = theme::BG;
+        w.noninteractive.weak_bg_fill = theme::BG;
+        w.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, theme::LINE);
+        w.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, theme::BODY);
+        w.noninteractive.corner_radius = radius;
+        for (state, fill) in [
+            (&mut w.inactive, theme::WIDGET),
+            (&mut w.hovered, theme::HOVER),
+            (&mut w.active, theme::ACTIVE),
+            (&mut w.open, theme::HOVER),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = egui::Stroke::NONE;
+            state.corner_radius = radius;
+            state.expansion = 0.0;
+            state.fg_stroke = egui::Stroke::new(1.0_f32, theme::TEXT);
+        }
+
+        let s = &mut style.spacing;
+        s.item_spacing = egui::vec2(8.0, 8.0);
+        s.button_padding = egui::vec2(10.0, 4.0);
+        s.interact_size.y = 24.0;
+        s.combo_width = 220.0;
+    });
+}
+
+/// One group of options under a plain title and a hairline.
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(18.0);
+    ui.label(egui::RichText::new(title).size(13.0).strong().color(theme::TEXT));
+    let y = ui.cursor().top() + 2.0;
+    ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0_f32, theme::LINE));
+    ui.add_space(12.0);
+    add(ui);
+}
+
+/// The two columns of a section, the labels as wide in every section so
+/// the controls line up from one to the next.
+fn options_grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Grid::new(id).num_columns(2).spacing([16.0, 8.0]).min_col_width(190.0).show(ui, add);
+}
+
+/// A problem or a warning: its text in its colour.
+fn note(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
 }
 
 /// The workspace's version, shown in the title bar and beside the heading
@@ -1376,14 +1609,17 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("Zip Launcher {VERSION}"))
-            .with_inner_size([680.0, 600.0])
-            .with_min_inner_size([520.0, 420.0]),
+            .with_inner_size([760.0, 820.0])
+            .with_min_inner_size([600.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Zip Launcher",
         options,
-        Box::new(|_| Ok(Box::new(Launcher::new()))),
+        Box::new(|cc| {
+            apply_style(&cc.egui_ctx);
+            Ok(Box::new(Launcher::new()))
+        }),
     )
 }
 
@@ -1407,7 +1643,10 @@ mod tests {
         let s = Settings {
             game_exe: r"D:\game\title.exe".into(),
             console: Console::SeriesS,
-            fsr: Fsr::Balanced,
+            fsr_version: FsrVersion::Fsr4,
+            fsr_quality: FsrQuality::Balanced,
+            frame_gen: true,
+            frame_gen_version: FrameGenVersion::Fsr4,
             output: "2560x1440".into(),
             ..Settings::default()
         };
@@ -1472,10 +1711,82 @@ mod tests {
                 ("ZIP_PANEL", "1".to_owned()),
             ]
         );
-        l.settings.fsr = Fsr::Quality;
+        // With FSR the output chosen is kept: the PC upscaler serves the
+        // title's FidelityFX at it.
+        l.settings.fsr_version = FsrVersion::Fsr4;
+        assert_eq!(
+            l.run_env(),
+            [
+                ("ZIP_FSR_PC", "1".to_owned()),
+                ("ZIP_UPSCALER", "7".to_owned()),
+                ("ZIP_OUTPUT", "2560x1440".to_owned()),
+                ("ZIP_FFX_SCALE", FFX_QUALITY_SCALE.to_owned()),
+                ("ZIP_LOG", "info".to_owned()),
+                ("ZIP_PANEL", "1".to_owned()),
+            ]
+        );
+        // 4K on Series X: the 4K presets, which set the output themselves.
+        l.settings.output = FSR_4K_OUTPUT.into();
         let env = l.run_env();
         assert!(env.contains(&("ZIP_FSR_4K", "quality".to_owned())));
-        assert!(!env.iter().any(|(name, _)| *name == "ZIP_OUTPUT"));
+        assert!(!env.iter().any(|(name, _)| ["ZIP_OUTPUT", "ZIP_FSR_PC", "ZIP_FFX_SCALE"].contains(name)));
+        l.settings.fsr_quality = FsrQuality::Performance;
+        assert!(l.run_env().contains(&("ZIP_FSR_4K", "performance".to_owned())));
+    }
+
+    #[test]
+    fn performance_needs_the_4k_presets_and_ultra_performance_is_not_there_yet() {
+        let mut l = launcher(Settings {
+            fsr_version: FsrVersion::Fsr4,
+            fsr_quality: FsrQuality::Performance,
+            output: FSR_4K_OUTPUT.into(),
+            ..Settings::default()
+        });
+        let level = |l: &Launcher| {
+            let label = l.settings.fsr_quality.label();
+            l.problems().into_iter().any(|p| p.contains(label))
+        };
+        assert!(!level(&l));
+        l.settings.console = Console::SeriesS;
+        assert!(level(&l), "no 4K presets on Series S");
+        // (Not sent at 0.5 where it crashed.)
+        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_FFX_SCALE"));
+        l.settings.console = Console::SeriesX;
+        l.settings.output = "1920x1080".into();
+        assert!(level(&l));
+        l.settings.output = FSR_4K_OUTPUT.into();
+        l.settings.fsr_quality = FsrQuality::UltraPerformance;
+        assert!(level(&l));
+        assert_eq!(l.fsr_4k_preset(), None);
+        // `zip` takes 0.5 to 1.0; the scales sent are in it.
+        for q in FsrQuality::ALL {
+            if let Some(scale) = q.ffx_scale() {
+                let s: f32 = scale.parse().unwrap();
+                assert!(s > 0.5 && s <= 1.0, "{q:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_settings_file_keeps_its_choices() {
+        let old = |text: &str| Settings::parse(text).unwrap();
+        let s = old("fsr = \"1080p\"\nfsr_mode = \"quality\"\nfsr_version = \"auto\"\nframe_gen = \"fsr4\"\n");
+        assert_eq!(
+            (s.fsr_version, s.fsr_quality, s.output.as_str(), s.frame_gen, s.frame_gen_version),
+            (FsrVersion::Fsr4, FsrQuality::Quality, "1920x1080", true, FrameGenVersion::Fsr4)
+        );
+        let s = old("fsr = \"1080p\"\nfsr_version = \"fsr3\"\nframe_gen = \"off\"\n");
+        assert_eq!((s.fsr_version, s.fsr_quality, s.frame_gen), (FsrVersion::Fsr3, FsrQuality::Balanced, false));
+        let s = old("fsr = \"performance\"\noutput = \"1920x1080\"\n");
+        assert_eq!(
+            (s.fsr_version, s.fsr_quality, s.output.as_str()),
+            (FsrVersion::Fsr4, FsrQuality::Performance, FSR_4K_OUTPUT)
+        );
+        let s = old("fsr = \"off\"\nfsr_version = \"auto\"\noutput = \"2560x1440\"\ngame_exe = 'x.exe'\n");
+        assert_eq!((s.fsr_version, s.output.as_str(), s.game_exe.as_str()), (FsrVersion::Off, "2560x1440", "x.exe"));
+        // A new file reads as written.
+        let new = Settings { fsr_version: FsrVersion::Fsr3, frame_gen: true, ..Settings::default() };
+        assert_eq!(Settings::parse(&toml::to_string_pretty(&new).unwrap()).unwrap(), new);
     }
 
     #[test]
@@ -1512,14 +1823,13 @@ mod tests {
     }
 
     #[test]
-    fn fsr_needs_series_x_and_its_dll() {
+    fn fsr_needs_its_dll() {
         let l = launcher(Settings {
-            fsr: Fsr::Quality,
+            fsr_version: FsrVersion::Fsr4,
             console: Console::SeriesS,
             ..Settings::default()
         });
         let problems = l.problems().join("\n");
-        assert!(problems.contains("Series X"), "{problems}");
         assert!(problems.contains(FIDELITYFX_DLL), "{problems}");
     }
 
@@ -1529,7 +1839,7 @@ mod tests {
         std::fs::create_dir_all(root.join("fidelityfx")).unwrap();
         std::fs::write(root.join("fidelityfx").join(FIDELITYFX_DLL), b"").unwrap();
         let mut l = launcher(Settings {
-            fsr: Fsr::Quality,
+            fsr_version: FsrVersion::Fsr4,
             ..Settings::default()
         });
         l.root = root.clone();
@@ -1558,11 +1868,11 @@ mod tests {
     }
 
     #[test]
-    fn fsr_1080p_serves_the_titles_fidelityfx_at_1080p() {
+    fn fsr_at_1080p_on_series_s_keeps_the_titles_scale_and_is_the_tried_one() {
         let mut l = launcher(Settings {
-            fsr: Fsr::Fsr1080p,
-            fsr_mode: FsrMode::Quality,
-            output: "2560x1440".into(),
+            fsr_version: FsrVersion::Fsr4,
+            console: Console::SeriesS,
+            output: "1920x1080".into(),
             run_log: false,
             ..Settings::default()
         });
@@ -1572,48 +1882,29 @@ mod tests {
                 ("ZIP_FSR_PC", "1".to_owned()),
                 ("ZIP_UPSCALER", "7".to_owned()),
                 ("ZIP_OUTPUT", "1920x1080".to_owned()),
-                ("ZIP_FFX_SCALE", "0.6666667".to_owned()),
                 ("ZIP_LOG", "info".to_owned()),
                 ("ZIP_PANEL", "1".to_owned()),
             ]
         );
-        // 2/3 of 1080p is 720p, as the title computes it.
-        let scale: f32 = FSR_1080P_SCALE.parse().unwrap();
-        assert_eq!([1920.0f32, 1080.0].map(|v| (v * scale) as u32), [1280, 720]);
-        assert_eq!(l.warnings().len(), 1);
-        // Series S: FidelityFX's own scale is already 2/3; no 4K preset's limit.
-        l.settings.console = Console::SeriesS;
-        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_FFX_SCALE"));
         assert!(l.warnings().is_empty());
-        assert!(!l.problems().iter().any(|p| p.contains("Series X")));
-        assert!(l.problems().iter().any(|p| p.contains(FIDELITYFX_DLL)));
-    }
-
-    #[test]
-    fn fsr_1080p_is_balanced_by_default_on_both_consoles() {
-        let mut l = launcher(Settings {
-            fsr: Fsr::Fsr1080p,
-            console: Console::SeriesS,
-            ..Settings::default()
-        });
-        assert_eq!(l.settings.fsr_mode, FsrMode::Balanced);
-        let scale = |l: &Launcher| {
-            l.run_env()
-                .into_iter()
-                .find(|(name, _)| *name == "ZIP_FFX_SCALE")
-                .map(|(_, v)| v)
-        };
-        assert_eq!(scale(&l).as_deref(), Some("0.5882353"));
-        assert!(l.warnings().iter().any(|w| w.contains("Equilibrado")));
+        // 2/3 of 1080p is 720p, as the title computes it.
+        let scale: f32 = FFX_QUALITY_SCALE.parse().unwrap();
+        assert_eq!([1920.0f32, 1080.0].map(|v| (v * scale) as u32), [1280, 720]);
+        // Balanced changes the scale: not tried, warned of.
+        l.settings.fsr_quality = FsrQuality::Balanced;
+        assert!(l.run_env().contains(&("ZIP_FFX_SCALE", FFX_BALANCED_SCALE.to_owned())));
+        assert_eq!(l.warnings().len(), 1);
+        // AMD's Balanced ratio.
+        let s: f32 = FFX_BALANCED_SCALE.parse().unwrap();
+        assert!((1.0 / s - 1.7).abs() < 1e-4);
+        // Series X at 1080p: FidelityFX's own scale there is 1.0, so it is sent.
+        l.settings.fsr_quality = FsrQuality::Quality;
         l.settings.console = Console::SeriesX;
-        assert_eq!(scale(&l).as_deref(), Some("0.5882353"));
-        // AMD's Balanced ratio, and above the 0.5 that crashed.
-        let s: f32 = FSR_1080P_BALANCED_SCALE.parse().unwrap();
-        assert!((1.0 / s - 1.7).abs() < 1e-4 && s > 0.5);
-        // Kept by name; a file without it takes Balanced.
-        let text = toml::to_string_pretty(&l.settings).unwrap();
-        assert!(text.contains("fsr_mode = \"balanced\""), "{text}");
-        assert_eq!(toml::from_str::<Settings>("fsr = \"1080p\"").unwrap().fsr_mode, FsrMode::Balanced);
+        assert!(l.run_env().contains(&("ZIP_FFX_SCALE", FFX_QUALITY_SCALE.to_owned())));
+        assert_eq!(l.warnings().len(), 1);
+        // The 4K presets are the tried ones on Series X.
+        l.settings.output = FSR_4K_OUTPUT.into();
+        assert!(l.warnings().is_empty());
     }
 
     #[test]
@@ -1687,17 +1978,6 @@ mod tests {
     }
 
     #[test]
-    fn the_1080p_option_is_kept_by_name() {
-        let s = Settings {
-            fsr: Fsr::Fsr1080p,
-            ..Settings::default()
-        };
-        let text = toml::to_string_pretty(&s).unwrap();
-        assert!(text.contains("fsr = \"1080p\""), "{text}");
-        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
-    }
-
-    #[test]
     fn the_preload_translates_the_games_shaders_then_warms_the_pipelines() {
         let l = launcher(Settings {
             log_level: LogLevel::Debug,
@@ -1714,16 +1994,15 @@ mod tests {
     #[test]
     fn frame_generation_rides_on_fsr() {
         // (A folder of its own: tests run on several threads at once.)
-        let root = std::env::temp_dir()
-            .join(format!("zip-launcher-framegen-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("zip-launcher-framegen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("fidelityfx");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(FIDELITYFX_DLL), b"").unwrap();
         let mut l = launcher(Settings {
-            fsr: Fsr::Fsr1080p,
+            fsr_version: FsrVersion::Fsr4,
             console: Console::SeriesS,
-            frame_gen: FrameGen::Fsr4,
+            frame_gen_version: FrameGenVersion::Fsr4,
             ..Settings::default()
         });
         l.root = root.clone();
@@ -1733,33 +2012,28 @@ mod tests {
                 .find(|(name, _)| *name == "ZIP_FIDELITYFX_FRAMEGEN")
                 .map(|(_, v)| v)
         };
+        // Off unless turned on, whatever its version.
+        assert_eq!(framegen(&l), None);
+        l.settings.frame_gen = true;
         assert_eq!(framegen(&l).as_deref(), Some("4"));
         // Without its DLL it does not start; with it, it does.
         assert!(l.problems().iter().any(|p| p.contains(FRAMEGEN_DLL)));
         std::fs::write(dir.join(FRAMEGEN_DLL), b"").unwrap();
         assert!(!l.problems().iter().any(|p| p.contains(FRAMEGEN_DLL)));
-        l.settings.frame_gen = FrameGen::Fsr3;
+        l.settings.frame_gen_version = FrameGenVersion::Fsr3;
         assert_eq!(framegen(&l).as_deref(), Some("1"));
         // Without FSR it is not applied, and does not stop the run.
-        l.settings.fsr = Fsr::Off;
+        l.settings.fsr_version = FsrVersion::Off;
         assert_eq!(framegen(&l), None);
         std::fs::remove_file(dir.join(FRAMEGEN_DLL)).unwrap();
         assert!(!l.problems().iter().any(|p| p.contains("Frame Generation")));
         std::fs::remove_dir_all(root).unwrap();
-        // Kept by name.
-        let s = Settings {
-            frame_gen: FrameGen::Fsr4,
-            ..Settings::default()
-        };
-        let text = toml::to_string_pretty(&s).unwrap();
-        assert!(text.contains("frame_gen = \"fsr4\""), "{text}");
-        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
     }
 
-    /// FSR 3.1 is asked for only when chosen and with an FSR option; one
-    /// left in the environment is taken out otherwise.
+    /// FSR 3.1 is asked for only when chosen; one left in the environment is
+    /// taken out otherwise.
     #[test]
-    fn the_fsr_version_is_set_only_when_chosen() {
+    fn the_fsr_version_is_set_only_when_fsr_3_is_chosen() {
         let version = |l: &Launcher| {
             l.run_env()
                 .into_iter()
@@ -1767,28 +2041,20 @@ mod tests {
                 .map(|(_, v)| v)
         };
         let mut l = launcher(Settings {
-            fsr: Fsr::Fsr1080p,
+            fsr_version: FsrVersion::Fsr4,
             ..Settings::default()
         });
-        assert_eq!(version(&l), None, "4.1.2 where offered, as before");
+        assert_eq!(version(&l), None, "4.1.2 where offered");
         assert!(MANAGED_VARS.contains(&"ZIP_FSR_VERSION"));
         l.settings.fsr_version = FsrVersion::Fsr3;
         assert_eq!(version(&l).as_deref(), Some("3"));
         // The 4K presets load the same upscaler.
-        l.settings.fsr = Fsr::Balanced;
+        l.settings.output = FSR_4K_OUTPUT.into();
         assert_eq!(version(&l).as_deref(), Some("3"));
         // Without FSR no upscaler of the PC is loaded.
-        l.settings.fsr = Fsr::Off;
+        l.settings.fsr_version = FsrVersion::Off;
         assert_eq!(version(&l), None);
-        // Kept by name, and a file from before it reads as automatic.
-        let s = Settings {
-            fsr_version: FsrVersion::Fsr3,
-            ..Settings::default()
-        };
-        let text = toml::to_string_pretty(&s).unwrap();
-        assert!(text.contains("fsr_version = \"fsr3\""), "{text}");
-        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
-        assert_eq!(toml::from_str::<Settings>("fsr = \"1080p\"").unwrap().fsr_version, FsrVersion::Auto);
+        assert!(!l.run_env().iter().any(|(name, _)| ["ZIP_FSR_4K", "ZIP_FSR_PC", "ZIP_UPSCALER"].contains(name)));
     }
 
     /// The value of `name` in the run's variables, if set.
