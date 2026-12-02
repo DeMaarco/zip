@@ -16,6 +16,8 @@ use std::process::Command;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
+mod send_log;
+
 /// The marker file at the root of the source tree.
 const ROOT_MARKER: &str = ".zip-root";
 /// Where the options are kept, beside the launcher in the project root.
@@ -405,6 +407,12 @@ struct Settings {
     /// `logs\run-crashes.log`); the log of the run before is kept
     /// ([`keep_last_log`]).
     run_log: bool,
+    /// The run's log is sent to the project when the run ends
+    /// ([`send_log`]): only for who asked for it here.
+    send_logs: bool,
+    /// This installation's random number, sent with a log; made at the
+    /// first run that sends one.
+    install_id: String,
     log_level: LogLevel,
     /// `ZIP_PANEL=1`: the F3 stats panel shown from the start (F3 then goes
     /// through its detailed view, its compact one and none).
@@ -454,6 +462,8 @@ impl Default for Settings {
             frame_gen: false,
             frame_gen_version: FrameGenVersion::default(),
             run_log: true,
+            send_logs: false,
+            install_id: String::new(),
             log_level: LogLevel::default(),
             stats_panel: true,
             ambient: false,
@@ -981,7 +991,24 @@ impl Launcher {
             }
             kept = keep_last_log(&self.logs_dir());
         }
-        let line = command_line(&zip, &self.run_args());
+        let mut line = command_line(&zip, &self.run_args());
+        if self.settings.run_log && self.settings.send_logs && send_log::endpoint().is_some() {
+            if !send_log::is_install_id(&self.settings.install_id) {
+                self.settings.install_id = send_log::new_install_id();
+                self.save_if_changed();
+            }
+            // The log of the run before, if its console was closed before
+            // `zip` ended and it never went.
+            let (logs, install) = (self.logs_dir(), self.settings.install_id.clone());
+            let places = log_places(&self.root, &self.settings);
+            std::thread::spawn(move || {
+                let _ = send_log::send_once(&logs, &logs.join("run.prev.log"), &install, &places);
+            });
+            // This run's, when `zip` ends.
+            if let Ok(launcher) = std::env::current_exe() {
+                line += &format!(" & {} {}", quote(&display(&launcher)), send_log::SEND_ARG);
+            }
+        }
         let env = self.run_env();
         self.status = match self.open_console(&line, env) {
             Ok(()) => format!("Iniciado: {line}"),
@@ -1372,6 +1399,12 @@ impl Launcher {
                         .on_hover_text(
                             "Se conservan los logs de las 9 partidas anteriores: run.prev.log es el de la última, run.prev2.log el de la de antes, y así.",
                         );
+                    if send_log::endpoint().is_some() {
+                        ui.add_enabled(s.run_log, egui::Checkbox::new(&mut s.send_logs, "Enviar el log al terminar la partida"))
+                            .on_hover_text(
+                                "Al cerrarse el juego, el launcher envía logs\run.log al proyecto para estudiar                                  el rendimiento. Antes quita las rutas de tu carpeta de usuario, del juego y del                                  proyecto. Va con la versión del launcher y un número aleatorio de esta                                  instalación, que distingue un equipo de otro y nada más. Apagado, no se envía                                  nada. Necesita «Guardar el log».",
+                            );
+                    }
                     ui.checkbox(&mut s.stats_panel, "Mostrar el panel de estadísticas al arrancar (F3 cambia de vista)")
                         .on_hover_text(
                             "FPS, gráfica de tiempo por fotograma, CPU por núcleo, qué ocupa la VRAM y la RAM, \
@@ -1796,7 +1829,38 @@ fn note(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
 /// so a report says which build it came from.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The paths a log loses before it is sent ([`send_log::scrub`]): the
+/// game's folder, the project's and the user's.
+fn log_places(root: &Path, settings: &Settings) -> Vec<(String, &'static str)> {
+    let mut places = Vec::new();
+    if let Some(dir) = Path::new(settings.game_exe.trim()).parent() {
+        places.push((display(dir), "<juego>"));
+    }
+    places.push((display(root), "<zip>"));
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        places.push((display(Path::new(&home)), "~"));
+    }
+    places
+}
+
+/// `zip-launcher --send-log`, which the run's console starts when `zip`
+/// has ended: sends the run's log if the options still ask for it, with no
+/// window.
+fn send_run_log() {
+    let root = project_root();
+    let (settings, _) = Settings::load(&root.join(SETTINGS_FILE));
+    if !(settings.run_log && settings.send_logs) {
+        return;
+    }
+    let logs = root.join("logs");
+    let _ = send_log::send_once(&logs, &logs.join("run.log"), &settings.install_id, &log_places(&root, &settings));
+}
+
 fn main() -> eframe::Result {
+    if std::env::args().any(|arg| arg == send_log::SEND_ARG) {
+        send_run_log();
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("Zip Launcher {VERSION}"))
