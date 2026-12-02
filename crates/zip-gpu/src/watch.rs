@@ -1148,6 +1148,16 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     spent.end();
 }
 
+/// For tests that act as the submission ([`ask_once`] to [`ask_once_end`],
+/// [`ask_ahead`]): one at a time, as the runtime's submitting thread is
+/// alone. The standing asking is one for the process; another test's
+/// asking would end this one's, or stand in its place, in the middle of it.
+#[cfg(test)]
+pub(crate) fn one_submission_in_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
@@ -4727,6 +4737,7 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
+        let _one = one_submission_in_test();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5034,6 +5045,12 @@ mod tests {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
         };
+        // Mapped and told as the runtime does: in a change of mapping, so
+        // that no other test's change is under way (one that unmapped this
+        // address and has not ended still leaves its blocks alone), and told
+        // as mapped anew, so that nothing another test noted of the address
+        // (foreign, absent, a view of its section) stays.
+        let _changing = title_memory_remapping();
         // SAFETY: a fresh pagefile section, mapped twice; the views keep
         // the section alive and the handle is closed by the caller.
         unsafe {
@@ -5050,8 +5067,10 @@ mod tests {
             let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
             assert_ne!(one, 0);
             assert_ne!(two, 0);
-            crate::inplace::title_memory_view(one, bytes, section as usize, 0);
-            crate::inplace::title_memory_view(two, bytes, section as usize, 0);
+            for view in [one, two] {
+                title_memory_remapped(view, bytes);
+                crate::inplace::title_memory_view(view, bytes, section as usize, 0);
+            }
             (section as usize, one, two)
         }
     }
@@ -6141,7 +6160,8 @@ mod port7_tests {
     /// parts for reading), the parts taken in any mix: every reader sees
     /// every note of a lower number of its range's pages (what keeps a write
     /// from being lost), and nobody waits for ever. (A watchdog fails the
-    /// test after 60 s.)
+    /// test after 60 s, which times the threads only: the check of what they
+    /// read comes after, as long as it takes.)
     #[test]
     fn a_fresh_number_sees_every_lower_note_and_nobody_deadlocks() {
         const P: usize = 1 << SHARD_SHIFT;
@@ -6149,11 +6169,11 @@ mod port7_tests {
         const ROUNDS: usize = 3000;
         static NOTES: Notes = Notes::new();
         static NUMBER: AtomicU64 = AtomicU64::new(0);
+        // Per thread: what it noted (page, number) and what it read
+        // (first, last, number, the notes read).
+        type Read = (usize, usize, u64, Vec<(usize, u64)>);
         let (done, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            // Per thread: what it noted (page, number) and what it read
-            // (first, last, number, the notes read).
-            type Read = (usize, usize, u64, Vec<(usize, u64)>);
             let logs: Vec<(Vec<(usize, u64)>, Vec<Read>)> = std::thread::scope(|s| {
                 let all: Vec<_> = (0..THREADS)
                     .map(|t| {
@@ -6188,33 +6208,38 @@ mod port7_tests {
                     .collect();
                 all.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            let mut by_page: std::collections::HashMap<usize, Vec<u64>> = Default::default();
-            for (noted, _) in &logs {
-                for &(p, n) in noted {
-                    by_page.entry(p).or_default().push(n);
-                }
+            done.send(logs).unwrap();
+        });
+        // (A thread's panic drops the sender: told at once, not as a deadlock.)
+        let logs = match wait.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(logs) => logs,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the parts' holders deadlocked"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("a thread of the test panicked"),
+        };
+        let mut by_page: std::collections::BTreeMap<usize, Vec<u64>> = Default::default();
+        for (noted, _) in &logs {
+            for &(p, n) in noted {
+                by_page.entry(p).or_default().push(n);
             }
-            by_page.values_mut().for_each(|v| v.sort_unstable());
-            let mut checked = 0;
-            for (_, read) in &logs {
-                for (first, last, now, seen) in read {
-                    let seen: std::collections::HashMap<usize, u64> = seen.iter().copied().collect();
-                    for (&p, ns) in by_page.iter().filter(|(p, _)| (*first..*last).contains(*p)) {
-                        // The highest note below the reader's number.
-                        let below = ns.partition_point(|n| n < now);
-                        if below > 0 {
-                            let wanted = ns[below - 1];
-                            let got = seen.get(&p).copied().unwrap_or(0);
-                            assert!(got >= wanted, "page {p}: read {got} with number {now}, note {wanted} missed");
-                            checked += 1;
-                        }
+        }
+        by_page.values_mut().for_each(|v| v.sort_unstable());
+        let mut checked = 0;
+        for (_, read) in &logs {
+            for (first, last, now, seen) in read {
+                let seen: std::collections::HashMap<usize, u64> = seen.iter().copied().collect();
+                for (&p, ns) in by_page.range(*first..*last) {
+                    // The highest note below the reader's number.
+                    let below = ns.partition_point(|n| n < now);
+                    if below > 0 {
+                        let wanted = ns[below - 1];
+                        let got = seen.get(&p).copied().unwrap_or(0);
+                        assert!(got >= wanted, "page {p}: read {got} with number {now}, note {wanted} missed");
+                        checked += 1;
                     }
                 }
             }
-            assert!(checked > 1000, "only {checked} checks");
-            done.send(()).unwrap();
-        });
-        wait.recv_timeout(std::time::Duration::from_secs(60)).expect("the parts' holders deadlocked (or a check failed)");
+        }
+        assert!(checked > 1000, "only {checked} checks");
     }
 
     /// The journal's functions themselves, with the switch on in all threads
@@ -6231,6 +6256,7 @@ mod port7_tests {
 
     /// `port`: 1, renderer port #7 on in all threads; 2, in every other.
     fn askers_and_a_submission(port: u8) {
+        let _one = one_submission_in_test();
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const PAGES: usize = 48;
         const HALF: usize = PAGES / 2;

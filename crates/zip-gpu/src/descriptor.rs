@@ -2848,10 +2848,11 @@ mod tests {
         desc[10] = addr as u32;
         desc[11] = (addr >> 32) as u32;
         let view = View::Placed(false, resource, desc);
-        let before = views_len();
         let [i, g] = words_for(view.clone());
         assert_eq!(g >> KIND_SHIFT, PLACED, "placed view above 1 TiB must stay inline");
-        assert_eq!(views_len(), before, "inline placed view must not spill into Views::list");
+        // This view's own entry, not the table's length: other tests make
+        // entries of their own meanwhile.
+        assert!(!VIEWS.read().unwrap().index.contains_key(&view), "inline placed view must not spill into Views::list");
         assert_eq!(view_at(i, g), Some(view));
     }
 
@@ -2873,7 +2874,6 @@ mod tests {
         desc[5] = 9;
         let (canon_res, _) = canonical_placed(false, resource, desc);
         let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == canon_res).count();
-        let before_entries = views_len();
         for n in 0..1_000u32 {
             // Varying padding (resource[1], resource[13], SRV desc[3], Tex2D union tail desc[8..10])
             // + ImageFormat + MemoryType + float TextureWarnLevelOfDetail + TexturePerfModulation
@@ -2890,8 +2890,11 @@ mod tests {
             desc[14] = (n as f32 * 0.013).to_bits();
             desc[15] = n;
             create_placed_srv(null, &resource, &desc, at);
+            // Each record names its view whole, no entry: asked of the record
+            // itself, as the table's length grows with other tests' entries.
+            let [_, _, g] = record_at(at).expect("a view's record");
+            assert_eq!(g >> KIND_SHIFT, PLACED, "view {n}: no entries leaked to Views::list");
         }
         assert_eq!(shapes(), 1, "varying LOD hints, SRV padding, and union tail must collapse to 1 shape");
-        assert_eq!(views_len(), before_entries, "no entries leaked to Views::list");
     }
 }
