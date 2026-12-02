@@ -37,8 +37,10 @@ const MESH_QUARTER: u32 = 32;
 
 /// Whether mesh programs past the host's 32 KiB of outputs at 128 vertices
 /// are split over host groups (`ZIP_MESH_SPLIT=1`). Off: they are refused,
-/// as before.
-fn mesh_split_on() -> bool {
+/// as before. Part of the translation: the shader cache keys on it
+/// (`super::super::mesh_split`, `zip-gpu`'s cache).
+pub(crate) fn mesh_split_on() -> bool {
+
     #[cfg(test)]
     if let Some(on) = TEST_SPLIT.with(std::cell::Cell::get) {
         return on;

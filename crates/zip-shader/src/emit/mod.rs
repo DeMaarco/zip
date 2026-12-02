@@ -259,6 +259,16 @@ pub fn geometry_shaders() -> bool {
     *ON.get_or_init(|| std::env::var("ZIP_GEOMETRY_SHADERS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `ZIP_MESH_SPLIT=1`; off by default, as before (a mesh program past the
+/// host's 32 KiB of outputs at 128 vertices is refused). On, such programs
+/// run each console group as four host groups (ReVIctory 6c1670a).
+///
+/// Part of the translation: the shader cache keys on it (`zip-gpu`'s does).
+pub fn mesh_split() -> bool {
+    lower::mesh_split::mesh_split_on()
+}
+
+
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction

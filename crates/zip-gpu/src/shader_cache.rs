@@ -174,6 +174,13 @@ fn build() -> [u8; BUILD_LEN] {
         if zip_shader::emit::geometry_shaders() {
             bytes.extend_from_slice(b"ZIP_GEOMETRY_SHADERS=1");
         }
+        // Mesh programs split over host groups (`ZIP_MESH_SPLIT=1`): with
+        // it a program past 32 KiB of outputs translates where it was
+        // refused, and the refusal may be cached. Only when on, as above.
+        if zip_shader::emit::mesh_split() {
+            bytes.extend_from_slice(b"ZIP_MESH_SPLIT=1");
+        }
+
         bytes
     });
     let mut hash = blake3::Hasher::new();
