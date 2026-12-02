@@ -7,6 +7,7 @@ mod agility;
 mod cache_check;
 mod census;
 mod inspect;
+mod pso;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -192,6 +193,15 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// What the pipeline descriptions saved by `ZIP_DUMP_PSO` are made of
+    /// (device methods 0x1c8 and 0x218, which the title goes without), and
+    /// whether the translator reads those of 0x218 as compute programs.
+    /// Counts, sizes and reasons only: the text can be passed on.
+    Pso {
+        /// The folder of the dump. Default: `pso-dump` in the cache, where
+        /// the launcher has it written.
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -289,6 +299,7 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         Command::CacheCheck { game, repair, all } => cache_check::run(game, repair, all),
+        Command::Pso { dir } => pso::run(dir),
     }
 }
 
