@@ -2031,8 +2031,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
-        // All of every group, unless the dispatch says otherwise.
-        if kind == zip_shader::emit::USER_DISPATCH_THREADS_X {
+        // All of every group, unless the dispatch says otherwise. (A split
+        // mesh program's mark says nothing to it: `dispatch_mesh`.)
+        if kind == zip_shader::emit::USER_DISPATCH_THREADS_X || kind == zip_shader::emit::USER_MESH_SPLIT {
             return 0;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
@@ -4260,6 +4261,9 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        // A program that runs each console group as several host groups
+        // (`zip_shader::emit::USER_MESH_SPLIT`, `ZIP_MESH_SPLIT=1`).
+        let x = x.saturating_mul(crate::pipeline::host_pipeline(self.pipeline as This).map_or(1, mesh_split));
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let prepared = if mesh_test() != 1 && mesh_kept(self.pipeline) {
@@ -5558,6 +5562,16 @@ fn thread_dimensions() -> bool {
 /// The groups of `size` threads that hold `threads`.
 fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
+}
+
+/// Host groups per title group of the mesh program of `p`: the `dword` of
+/// its `USER_MESH_SPLIT` mark, 1 without one. Ported from ReVIctory 6c1670a.
+fn mesh_split(p: &HostPipeline) -> u32 {
+    p.stages
+        .iter()
+        .flat_map(|s| s.translated().host.user_data.iter())
+        .find(|u| u.root == RootType::Other(zip_shader::emit::USER_MESH_SPLIT))
+        .map_or(1, |u| u.dword.max(1))
 }
 
 /// Where a compute pipeline's user data has a word the host computes: the

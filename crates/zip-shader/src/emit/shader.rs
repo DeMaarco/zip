@@ -113,6 +113,13 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword of a mesh program that runs
+/// each console group as several host groups (`ZIP_MESH_SPLIT=1`: its
+/// outputs pass the host's 32 KiB at the console's 128 vertices): the host
+/// dispatches the metadata's `dword` (4) times the title's group count and
+/// sets the dword to 0. The program reads the console group as the host
+/// group's id divided by that. Ported from ReVIctory 6c1670a.
+pub const USER_MESH_SPLIT: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

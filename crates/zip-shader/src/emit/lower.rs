@@ -25,6 +25,10 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// Mesh programs past 32 KiB of outputs at 128 vertices as four host groups.
+#[path = "mesh_split.rs"]
+pub(super) mod mesh_split;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -364,6 +368,8 @@ struct Lower<'a> {
     no_barrier: HashSet<usize>,
     /// Whether arbitrary outputs were pruned against a paired pixel shader.
     pruned: bool,
+    /// Mesh: host groups per console group (`mesh_split.rs`), 0 unsplit.
+    mesh_split: u32,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -2305,6 +2311,7 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             pruned: keep.is_some(),
+            mesh_split: 0,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -2984,6 +2991,7 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        self.mesh_split_fit();
         self.inputs()?;
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
@@ -3166,6 +3174,7 @@ impl<'a> Lower<'a> {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
                 };
+                let g = self.console_group(g);
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
@@ -13427,7 +13436,13 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit output the stage data does not mark");
         }
         // A mesh lane writes its own vertex or primitive, where it exports.
-        let at = if mesh {
+        // (Split: its vertex at its slot in this host group, if it has one.)
+        let mut slot = None;
+        let at = if mesh && self.mesh_split > 0 && !primitive {
+            let (g, at) = self.split_store(guard);
+            slot = Some(at);
+            self.begin_guarded(Some(g))
+        } else if mesh {
             let flat = self.mesh_thread();
             let limit = if let Some(m) = self.s.mesh {
                 if primitive {
@@ -13493,7 +13508,8 @@ impl<'a> Lower<'a> {
                 x,
             ];
             if mesh {
-                args.push(self.mesh_thread());
+                let at = slot.unwrap_or_else(|| self.mesh_thread());
+                args.push(at);
             }
             let void = self.s.t.void;
             self.s.op(
@@ -13540,10 +13556,7 @@ impl<'a> Lower<'a> {
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
-        let written = self.s.mesh.map(|m| {
-            m.max_vertices
-                .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
-        });
+        let written = self.console_vertices();
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
@@ -13555,6 +13568,9 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if self.mesh_split > 0 {
+            culled = self.split_indices(culled, &mut indices);
         }
         let mut args = vec![flat];
         for i in indices {
