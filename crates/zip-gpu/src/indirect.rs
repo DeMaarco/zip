@@ -138,7 +138,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         asked = g.x;
         // The counts after the first mean nothing (`one_dim`).
         bool one = ONE_DIM && g.x > 0;
-        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
+        // A mesh program that runs each console group as several host
+        // groups (its count in `kind`'s bits from 8 on: `bound_split`).
+        uint split = max(kind >> 8, 1u);
+        g = uint3(min(g.x * split, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -408,18 +411,38 @@ fn validate_layout(
 /// until the next clamp into it: executions read it with no barrier of
 /// their own. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). `None` if the clamp or alignment is not
-/// available.
+/// available. (The draws call [`bound_split`]; the tests this.)
+#[cfg(test)]
 pub(crate) fn bound(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
-    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    bound_split(list, src, count, spec, 1)
+}
+
+/// [`bound`] of mesh records for a program that runs each console group as
+/// `split` host groups (`zip_shader::emit::USER_MESH_SPLIT`,
+/// `ZIP_MESH_SPLIT=1`): each record's group count comes out `split` times
+/// what the title asked, as a direct dispatch's does (`crate::draw`
+/// `dispatch_mesh`). Without it such a program run indirectly would draw the
+/// first quarter of its console groups alone. The count rides in `kind`'s
+/// bits from 8 on, which the clamp's tests of `kind` (draws 0 and 1,
+/// dispatches 2, mesh above) do not see. Ported from ReVIctory 09ca628.
+pub(crate) fn bound_split(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    split: u32,
+) -> Option<ID3D12Resource> {
+    let bytes = validate_layout((kind, stride, records), src.1, count.map(|(_, off)| off))?;
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "ours clamp-one".into());
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+    let kind = if kind == 10 && split > 1 { kind | split.min(255) << 8 } else { kind };
+    clamp_into(list, c, &dst, budget, src, count, (kind, stride, records), false).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -480,8 +503,10 @@ fn record_clamp_as(
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    // (A mesh split count in the bits from 8 on, [`bound_split`]: the
+    // layout is the plain kind's.)
     let Some(bytes) = validate_layout(
-        (kind, stride, records),
+        (kind & 0xff, stride, records),
         src_offset,
         count.map(|(_, off)| off),
     ) else {
