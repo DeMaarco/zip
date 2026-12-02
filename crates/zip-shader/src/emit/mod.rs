@@ -96,6 +96,8 @@
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
+mod cube_array_tests;
+#[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
@@ -1050,20 +1052,31 @@ fn emit_program_pruned(
         }
         _ => 0,
     };
-    let l = lower::lower_pruned(
-        &lower::Parts {
-            native,
-            p,
-            st,
-            io,
-            res,
-            inputs,
-            outputs,
-            prims,
-            mesh_stride,
-        },
-        keep,
-    )?;
+    // The resource kinds the console compiler noted for the descriptor loads
+    // (it notes some of them): what tells a cube array's 2D-array accesses
+    // (`emit/cube.rs`; ported from ReVIctory f60e7a7).
+    let view_kinds = c
+        .part(FourCC::DXIL)
+        .and_then(|d| crate::native::program_notes(d.data).ok())
+        .and_then(|notes| notes.into_iter().find(|n| n.stage == native.stage))
+        .map(|n| n.descriptor_loads.iter().map(|d| (d.at, d.kind)).collect())
+        .unwrap_or_default();
+    let l = lower::with_view_kinds(view_kinds, || {
+        lower::lower_pruned(
+            &lower::Parts {
+                native,
+                p,
+                st,
+                io,
+                res,
+                inputs,
+                outputs,
+                prims,
+                mesh_stride,
+            },
+            keep,
+        )
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

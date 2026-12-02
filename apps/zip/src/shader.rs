@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use zip_game::sgd5;
 use zip_shader::gfx10::{self, Instruction};
-use zip_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
+use zip_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs, program_notes};
 
 /// Files above this size are skipped (read whole into memory for now).
 pub(crate) const MAX_FILE: u64 = 2 << 30;
@@ -99,7 +99,22 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     Some(Ok(programs)) if !programs.is_empty() => {
                         t.with_native += 1;
                         let mut list = Vec::new();
-                        for n in &programs {
+                        // What the program records keep besides the code
+                        // (float mode, clamp and IEEE bits, the noted
+                        // descriptor loads: ported from ReVIctory f60e7a7).
+                        let notes = if disasm {
+                            dxil.and_then(|p| program_notes(p.data).ok()).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        for (k, n) in programs.iter().enumerate() {
+                            if let Some(note) = notes.get(k).filter(|note| note.stage == n.stage) {
+                                listing.push(format!(
+                                    "    {:?} float mode {:#x}, dx10 clamp {}, ieee {}",
+                                    note.stage, note.float_mode, note.dx10_clamp, note.ieee_mode
+                                ));
+                                listing.extend(note.descriptor_loads.iter().map(|d| format!("    {d:?}")));
+                            }
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
                             if disasm {

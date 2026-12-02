@@ -149,6 +149,7 @@ fn build() -> [u8; BUILD_LEN] {
             "ZIP_BVH_FENCES",
             "ZIP_BVH_BOUNDS",
             "ZIP_EARLY_DEPTH",
+            "ZIP_CUBE_ARRAYS",
         ] {
 
             bytes.extend_from_slice(name.as_bytes());

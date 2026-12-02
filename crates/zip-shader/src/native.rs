@@ -608,6 +608,143 @@ pub struct UsedResource {
     pub slot: u8,
 }
 
+/// What a program's record says besides what [`NativeProgram`] keeps: the
+/// float settings the program starts with and the descriptor loads the
+/// compiler noted. Read from the console compiler's own record (ReVIctory
+/// f60e7a7 compared it with the compiler's listings of small test programs):
+///
+/// ```text
+/// record +0x40 u8 hardware stage, u8 API stage, u8 ISA, u8 0
+///        +0x44 u32 float mode (MODE register bits 0-7: rounding in 0-3,
+///              f32 denormals in 4-5, f16/f64 denormals in 6-7)
+/// E+0x00 u32 flags: bit 0 DX10 clamp, bit 1 IEEE mode
+/// E+0x1c u64 descriptor-load header: u64 (unused, 0xDEADBEEF...), u64
+///        table, u32 table bytes, u32 (7 seen); 16-byte entries: u32 byte
+///        offset of the `s_load` in the code, u8 1, u8 class (0 SRV, 1 UAV,
+///        2 CBV, 3 sampler), u8 resource kind (DXIL's), u8 0, u32 register,
+///        u32 space
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramNotes {
+    pub stage: HwStage,
+    /// MODE's float bits as the program starts (0xC0 for every program the
+    /// console compiler made in tests: round to nearest, f32 denormals
+    /// flushed, f16 and f64 denormals kept).
+    pub float_mode: u32,
+    /// The clamp bit makes NaN 0 (DX10 clamp).
+    pub dx10_clamp: bool,
+    pub ieee_mode: bool,
+    pub descriptor_loads: Vec<DescriptorLoad>,
+}
+
+/// A scalar load of one descriptor, as the console compiler notes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorLoad {
+    /// Byte offset of the `s_load_dword*` in the program's code.
+    pub at: u32,
+    /// 0 SRV, 1 UAV, 2 CBV, 3 sampler.
+    pub class: u8,
+    /// DXIL's resource kind: 1 Texture1D, 2 Texture2D, 3 Texture2DMS,
+    /// 4 Texture3D, 5 TextureCube, 6 Texture1DArray, 7 Texture2DArray,
+    /// 8 Texture2DMSArray, 9 TextureCubeArray, 10 TypedBuffer, 11 RawBuffer,
+    /// 12 StructuredBuffer, 13 CBuffer, 14 Sampler.
+    pub kind: u8,
+    pub register: u32,
+    pub space: u32,
+}
+
+/// DXIL's resource kind of a cube array view ([`DescriptorLoad::kind`]).
+pub const KIND_TEXTURE_CUBE_ARRAY: u8 = 9;
+
+const RECORD_FLOAT_MODE: usize = 0x44;
+const STAGE_FLAGS: usize = 0x00;
+const STAGE_LOADS: usize = 0x1c;
+const LOAD_ENTRY: usize = 16;
+const MAX_LOADS: usize = 4096;
+
+/// The [`ProgramNotes`] of each native program of a `DXIL` part, in the
+/// order of [`native_programs`]; empty for the PC layout and for `ACCC`
+/// parts. A record too short for a field leaves it at its default.
+pub fn program_notes(part: &[u8]) -> Result<Vec<ProgramNotes>, ShaderError> {
+    let mut out = Vec::new();
+    for blob in fssm_blobs(part)? {
+        out.extend(notes(&blob)?);
+    }
+    Ok(out)
+}
+
+fn notes(fssm: &[u8]) -> Result<Vec<ProgramNotes>, ShaderError> {
+    if fssm.get(0..4) != Some(b"FSSM") {
+        return Err(Malformed("native blob lacks FSSM magic"));
+    }
+    let payload = &fssm[FSSM_HEADER.min(fssm.len())..];
+    let mut out = Vec::new();
+    for (stage, at) in SLOTS {
+        let start = u64_at(payload, at)?;
+        if start == ABSENT {
+            continue;
+        }
+        let record =
+            bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
+        let stage_data = &payload[(start + RECORD_SIZE) as usize..];
+        let flags = u32_at(stage_data, STAGE_FLAGS).unwrap_or(0);
+        let mut descriptor_loads = Vec::new();
+        if let Ok(header) = u64_at(stage_data, STAGE_LOADS)
+            && let Some(h) = bytes(payload, header, 0x18)
+        {
+            let table = u64_at(h, 8)?;
+            let len = (u32_at(h, 16)? as usize).min(MAX_LOADS * LOAD_ENTRY);
+            if let Some(t) = bytes(payload, table, len as u64) {
+                for e in t.as_chunks::<LOAD_ENTRY>().0 {
+                    descriptor_loads.push(DescriptorLoad {
+                        at: le32(e, 0),
+                        class: e[5],
+                        kind: e[6],
+                        register: le32(e, 8),
+                        space: le32(e, 12),
+                    });
+                }
+            }
+        }
+        out.push(ProgramNotes {
+            stage,
+            float_mode: u32_at(record, RECORD_FLOAT_MODE)?,
+            dx10_clamp: flags & 1 != 0,
+            ieee_mode: flags & 2 != 0,
+            descriptor_loads,
+        });
+    }
+    Ok(out)
+}
+
+/// The unpacked `FSSM` blobs of a `DXIL` part.
+fn fssm_blobs(part: &[u8]) -> Result<Vec<std::borrow::Cow<'_, [u8]>>, ShaderError> {
+    if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
+        return Ok(Vec::new());
+    }
+    let count = u32_at(part, XDAT_OFFSET + 4)? as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return Err(Malformed("implausible XDAT entry count"));
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let at = XDAT_OFFSET + 12 + 12 * i;
+        let kind = u32_at(part, at)?;
+        if kind != KIND_NATIVE && kind != KIND_NATIVE_RAW {
+            continue;
+        }
+        let offset = u32_at(part, at + 4)?.into();
+        let size = u32_at(part, at + 8)?.into();
+        let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
+        out.push(if kind == KIND_NATIVE_RAW {
+            std::borrow::Cow::Borrowed(blob)
+        } else {
+            std::borrow::Cow::Owned(unpack(blob)?)
+        });
+    }
+    Ok(out)
+}
+
 /// The native programs in a `DXIL` part's data, or in an `ACCC` part's
 /// ([`fspx_program`]); empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
@@ -1353,6 +1490,65 @@ mod tests {
         blob[e + VS_INPUT_COUNT..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
         let p = &native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap()[0];
         assert!(matches!(p.io, StageIo::Ms(_)));
+    }
+
+    /// The float mode, the clamp and IEEE bits and the descriptor-load notes
+    /// at the places the console compiler's listings put them.
+    #[test]
+    fn reads_program_notes() {
+        let mut blob = fssm(&[(HwStage::Ps, &PS_CODE)]);
+        let record = FSSM_HEADER + u64_at(&blob, FSSM_HEADER + slot(HwStage::Ps)).unwrap() as usize;
+        let stage = stage_data_at(&blob, HwStage::Ps);
+        blob[record + RECORD_FLOAT_MODE..][..4].copy_from_slice(&0xC0u32.to_le_bytes());
+        blob[stage + STAGE_FLAGS..][..4].copy_from_slice(&1u32.to_le_bytes());
+        // The header and two entries at the end of the payload.
+        let header = (blob.len() - FSSM_HEADER) as u64;
+        blob[stage + STAGE_LOADS..][..8].copy_from_slice(&header.to_le_bytes());
+        blob.extend_from_slice(&ABSENT.to_le_bytes());
+        blob.extend_from_slice(&(header + 0x18).to_le_bytes());
+        blob.extend_from_slice(&32u32.to_le_bytes());
+        blob.extend_from_slice(&7u32.to_le_bytes());
+        for (at, class, kind, register) in [(0x54u32, 0u8, 9u8, 1u32), (0x5c, 3, 14, 0)] {
+            blob.extend_from_slice(&at.to_le_bytes());
+            blob.extend_from_slice(&[1, class, kind, 0]);
+            blob.extend_from_slice(&register.to_le_bytes());
+            blob.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let payload = (blob.len() - FSSM_HEADER) as u64;
+        blob[8..16].copy_from_slice(&payload.to_le_bytes());
+        let notes = program_notes(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap();
+        assert_eq!(
+            notes,
+            vec![ProgramNotes {
+                stage: HwStage::Ps,
+                float_mode: 0xC0,
+                dx10_clamp: true,
+                ieee_mode: false,
+                descriptor_loads: vec![
+                    DescriptorLoad {
+                        at: 0x54,
+                        class: 0,
+                        kind: KIND_TEXTURE_CUBE_ARRAY,
+                        register: 1,
+                        space: 0
+                    },
+                    DescriptorLoad {
+                        at: 0x5c,
+                        class: 3,
+                        kind: 14,
+                        register: 0,
+                        space: 0
+                    },
+                ],
+            }]
+        );
+        // The program itself reads as before.
+        assert_eq!(
+            native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))]))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
