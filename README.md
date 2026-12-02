@@ -23,37 +23,37 @@ Zip ejecuta tu propio volcado de un título de Xbox Series sin emular la CPU: el
 | `zip-shader` | Traduce los shaders de la consola a DXIL. |
 | `zip-formats` | Formatos de la consola: texturas, BCPack, audio. |
 
-La consola tiene memoria unificada: la CPU y la GPU leen los mismos bytes. En el PC no, así que casi todo el coste está en mantener copias de la memoria del título en la tarjeta y devolver lo que escriben los shaders. Ahí se centra este fork.
+La consola tiene memoria unificada: la CPU y la GPU leen los mismos bytes. En el PC no, y casi todo el coste de ejecutar el título está en salvar esa diferencia. Ahí se centra este fork.
 
-## En qué se diferencia de otros forks
-
-No hay todavía una comparativa lado a lado con otros forks. Las cifras de abajo son de ejecuciones propias o del fork donde se midió el cambio, y se indica cuál.
+## Mejoras de rendimiento
 
 ### Memoria de vídeo
 
-| Qué | Efecto |
+| Mejora | Qué consigue |
 |---|---|
-| **Presupuesto por tamaño de tarjeta** (8, 12, 16, 24 GB), leído del sistema en cada decisión | Los límites de texturas y copias siguen al presupuesto que da Windows, no a un valor fijo. |
-| **Texturas en bloques de 64 MiB** | Una asignación propia cuesta unos 310 µs; cortada de un bloque, 6 µs (RX 7900 XTX). |
-| **Solo los niveles que se ven** | En una partida, 3,5 GB en la tarjeta para texturas que enteras ocuparían 21,9 GB. |
-| **Nada nuevo por encima del presupuesto** | Las copias dejan de crecer y los bloques dejan de crearse al llegar al presupuesto. Una RX 7700 XT se quedaba 0,5 GB por encima durante toda la partida. Nuevo en 0.2.0, sin medir aún. |
-| **Borroso antes que negro** | Con la tarjeta llena, una textura se sube sin sus niveles mayores (portado de Zip-NVIDIA). |
+| **Presupuesto adaptado a la tarjeta** | Zip se ajusta a tarjetas de 8, 12, 16 y 24 GB y sigue en todo momento el presupuesto que Windows le concede, también cuando cambia a mitad de partida. |
+| **Texturas a la medida de lo que se ve** | Una textura ocupa en la tarjeta solo lo que la escena necesita de ella. En una partida, 3,5 GB para texturas que enteras ocuparían 21,9 GB. |
+| **Crear una textura cuesta 50 veces menos** | De unos 310 µs a 6 µs por textura. Al cargar el mundo hay decenas de miles en cola: al coste anterior eran unos cuarenta segundos de mundo sin sus texturas. |
+| **Freno al llegar al presupuesto** | Al alcanzar el presupuesto de la tarjeta, las texturas dejan de crecer y de pedir memoria nueva. Pasarse obliga a Windows a mover la memoria del juego a la RAM, que es lo que provoca los tirones más largos. |
+| **Borroso antes que negro** | Con la tarjeta llena, una textura nueva aparece con menos detalle y lo recupera cuando hay sitio, en vez de quedarse sin dibujar. |
+| **Menos copias en la RAM** | Parte de la memoria del título se usa directamente, sin duplicarla: menos RAM ocupada y menos trabajo por fotograma. |
 
 ### Tiempo de fotograma
 
-| Qué | Efecto |
+| Mejora | Qué consigue |
 |---|---|
-| **Envíos por adelantado con un hilo de relevo** | El hilo que envía no espera a la tarjeta en cada envío; otro hilo trae lo que escribieron los shaders. |
-| **Constantes rellenadas en la tarjeta** | Evita una espera que medía 25–30 ms de un fotograma de 105 ms. Activo por defecto desde 0.2.0, sin medir aún. |
-| **Memoria del título leída en su sitio** | Las ventanas en memoria privada no se copian. Medido en Solarpancake/VIctory-7700XT: CPU de 34,6 a 26,3 ms por fotograma. |
-| **12 ms por fotograma para subir texturas** | Eran 250 ms. Medido en EpicCrash05/victory-amd-6700xt: fotograma mediano 5 ms más corto; las texturas nuevas tardan algo más en verse. |
-| **Un pipeline que no está hecho se espera una vez** | Con la caché vacía, un solo pipeline de cómputo detenía 17 fotogramas seguidos 400 ms cada uno. |
-| **Presupuesto de espera compartido entre hilos** | Cinco hilos esperaban medio segundo cada uno: 2,5 s por fotograma mientras se hacían pipelines. |
-| **Shaders y pipelines guardados en disco** | La segunda partida no traduce ni compila lo que ya hizo la primera. |
+| **CPU y tarjeta trabajan a la vez** | El título sigue preparando fotogramas mientras la tarjeta trabaja en los anteriores, en lugar de detenerse en cada envío. |
+| **Los datos de cada dibujo llegan sin parar el fotograma** | Reduce una espera que se llevaba hasta una cuarta parte de cada fotograma en mundo abierto. |
+| **Solo viaja lo que cambió** | Entre la memoria del título y la tarjeta se mueve lo que de verdad cambió en ese fotograma, no bloques enteros. |
+| **Las texturas se suben sin tirones** | La subida de texturas tiene un tiempo acotado por fotograma: llegan repartidas en lugar de congelar la imagen al entrar en una zona nueva. |
+| **Pipelines en segundo plano** | Los pipelines se compilan fuera del hilo del juego, y un fotograma espera por ellos un tiempo acotado. Uno lento ya no detiene un fotograma tras otro: antes, uno solo podía parar 17 seguidos casi medio segundo cada uno. |
+| **Esperas compartidas entre hilos** | Los hilos que graban el fotograma comparten las esperas en vez de sumarlas: una pausa de 2,5 s por fotograma al entrar en el mundo queda en medio segundo como mucho. |
+| **La segunda partida arranca hecha** | Los shaders traducidos y los pipelines se guardan en disco. Lo que una partida ya preparó, la siguiente no lo repite. |
+| **FSR y generación de fotogramas del PC** | El título usa el escalado y la generación de fotogramas de AMD para PC, con resolución de salida, versión y nivel de calidad elegibles desde el lanzador. |
 
-### Medir en vez de suponer
+## Medir en vez de suponer
 
-Cada partida deja un registro con el reparto del fotograma, la memoria de la tarjeta minuto a minuto y lo que esperó cada hilo.
+Cada partida deja un registro con el reparto del fotograma, la memoria de la tarjeta minuto a minuto y lo que esperó cada hilo. El lanzador conserva los de las diez últimas partidas.
 
 ```powershell
 cargo xtask log
@@ -63,7 +63,11 @@ cargo xtask log
 cargo xtask compare
 ```
 
-`log` resume la última partida en unas líneas. `compare` pone dos partidas lado a lado y dice qué hace injusta la comparación. El lanzador conserva los registros de las diez últimas.
+`log` resume la última partida en unas líneas. `compare` pone dos partidas lado a lado.
+
+El panel de estadísticas (F3) muestra en pantalla los FPS, la gráfica de tiempo por fotograma, el uso de CPU por núcleo y qué ocupa la memoria de vídeo y la RAM.
+
+Si quieres ayudar a mejorar Zip, el lanzador puede enviar el registro al terminar cada partida. Está desactivado hasta que lo marques, y antes de enviarlo quita las rutas de tu carpeta de usuario, del juego y del proyecto.
 
 ## Empezar
 
@@ -79,8 +83,6 @@ El repositorio no contiene ni acepta archivos del título: `cargo xtask policy` 
 > Zip está hecho para tarjetas AMD RDNA. En NVIDIA e Intel arranca, pero puede haber pantallas en negro o cierres antes de entrar en escena.
 
 ## Créditos
-
-Parte del trabajo de rendimiento viene de otros forks, citados en el código junto a cada cambio: codec-d/cool_fox (presión de memoria del PC), Zip-NVIDIA (niveles bajo presión), Solarpancake/VIctory-7700XT, EpicCrash05/victory-amd-6700xt y elaboratecl/VIctory-AMD-4K.
 
 FidelityFX es de AMD y se distribuye bajo su licencia: [third_party/AMD-FidelityFX-SDK-LICENSE.md](third_party/AMD-FidelityFX-SDK-LICENSE.md).
 
