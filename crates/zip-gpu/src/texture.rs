@@ -524,23 +524,10 @@ fn short_hold() -> bool {
     *ON.get_or_init(|| std::env::var_os("ZIP_TEXTURE_SHORT_HOLD").is_none_or(|v| v != "0"))
 }
 
-/// Whether a texture all of whose memory is mapped is read through the
-/// kernel's copy instead of in place (`ZIP_TEXTURE_COPY=1`; off by
-/// default). Round 3 of the memory work read every such texture that way
-/// to be safe from pages taken away under the read; it cost 0.6 ms per MB
-/// against 0.3 in place (90-105 ms a frame while the world streams in, runs
-/// 72 and 73, against 20-40), and both runs with it lost the graphics
-/// device, for a reason not found. The read in place is safe now for
-/// another reason (`crate::watch::title_memory_reading`); this switch is
-/// left to tell whether the copy was what lost the device.
-fn through_copy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ZIP_TEXTURE_COPY").is_some_and(|v| v == "1"))
-}
-
 /// Calls `f` with the `size` bytes of title memory at `memory`, read
 /// through the kernel into this thread's read buffer; pages that are not
 /// there read as zeros. The bytes are those a read in place would see.
+#[cfg(test)]
 fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
     let _census = crate::census::tag();
     with_read(size, |read| {
@@ -1471,9 +1458,6 @@ impl Staging {
             }
             size
         };
-        if through_copy() {
-            return with_title(self.memory, size, refresh_whole);
-        }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `mapped` is held (it is, to the end).
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };

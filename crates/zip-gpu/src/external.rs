@@ -100,6 +100,20 @@ pub fn upscaled(render: [u32; 2], output: [u32; 2]) {
     }
 }
 
+/// What gives the bytes the title holds of the memory it asked the system
+/// for ([`title_memory_from`]).
+static TITLE_MEMORY: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+/// Says where the F3 overlay gets the title's memory from, in bytes.
+pub fn title_memory_from(get: fn() -> u64) {
+    let _ = TITLE_MEMORY.set(get);
+}
+
+/// The bytes the title holds, for the F3 overlay (`None`: nobody counts).
+pub(crate) fn title_memory() -> Option<u64> {
+    TITLE_MEMORY.get().map(|get| get())
+}
+
 /// (FSR major version, 0 none; render size; output size) for the overlay.
 pub(crate) fn upscaler_status() -> (u8, [u32; 2], [u32; 2]) {
     let (render, output) = *UPSCALE.lock().unwrap_or_else(|e| e.into_inner());

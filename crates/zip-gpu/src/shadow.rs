@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod spares;
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -6724,7 +6726,7 @@ fn lookup_locked(address: u64, end: u64, len: u64, any: bool) -> Option<Arc<Shad
         let len = entry.end - key.0;
         // Renderer port 1 (`crate::port`, `ZIP_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not. Other title
-        // buffers are always copies (`crate::inplace::on` places windows
+        // buffers are always copies (`crate::inplace::place_window` places windows
         // only).
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
@@ -7262,8 +7264,9 @@ static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
 /// The size of [`EXACT`]'s map at which its next sweep comes.
 static EXACT_SWEEP_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last frame line: askings for such copies, copies made, and
+/// those of them on a buffer used before ([`spares`]).
+static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -7303,6 +7306,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             return Some(shadow.clone());
         }
     }
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
     let mut map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_EXACT_W, &EXACT);
     if let Some((shadow, used)) = map.get(&(address, len)) {
         used.store(now, Ordering::Relaxed);
@@ -7317,14 +7321,32 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || used.load(Ordering::Relaxed) + LATELY > now
+            let stays =
+                Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || used.load(Ordering::Relaxed) + LATELY > now;
+            if !stays {
+                gone.push(shadow.clone());
+            }
+            stays
         });
         EXACT_SWEEP_AT.store((map.len() * 2).max(MANY), Ordering::Relaxed);
     }
     // The host buffer is made without the lock (a driver call), and the
     // map asked again after: a thread that made the same copy meanwhile wins.
     drop(map);
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    // Their buffers are for the next copies of their size (`spares`).
+    for shadow in gone {
+        let (buffer, data, size) = (shadow.buffer.clone(), shadow.data, shadow.len.next_multiple_of(256));
+        drop(shadow);
+        spares::put(buffer, data, size);
+    }
+    let size = len.next_multiple_of(256);
+    let (buffer, data) = match spares::take(size) {
+        Some(spare) => {
+            EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            spare
+        }
+        None => host()?.shared_buffer(size)?,
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -7348,16 +7370,18 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, again] = [0, 1, 2].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
     let kept = EXACT.read().unwrap_or_else(|e| e.into_inner()).len();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; ZIP_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame ({:.1} of them on a buffer used before; {} spare now), {kept} kept",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        again as f64 / frames,
+        spares::kept()
     );
 }
 

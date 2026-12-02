@@ -77,52 +77,6 @@ pub(crate) static TRACE_UPQ: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Microsecond timers for `ZIP_SUBMIT_TRACE=1`: `[card_steps_us, upq_us, tables_us, bind_us]`.
 pub(crate) static TRACE_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Lock-free set of shadow IDs that any shader has ever declared GPU UAV writes
-/// to (e.g. the 174 MB skinning heap). Used by `shadow_mode() == 2` so direct
-/// shadow CBVs never push `Step::Refresh` onto write-contested heaps (avoiding
-/// `merge_under_writes` / `settle_stale` GPU stalls).
-static GPU_WRITTEN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-
-#[inline]
-pub(crate) fn mark_gpu_written(shadow_id: u64) {
-    if shadow_id == 0 {
-        return;
-    }
-    for slot in &GPU_WRITTEN {
-        let cur = slot.load(Relaxed);
-        if cur == shadow_id {
-            return;
-        }
-        if cur == 0 {
-            if slot.compare_exchange(0, shadow_id, Relaxed, Relaxed).is_ok() {
-                return;
-            }
-            if slot.load(Relaxed) == shadow_id {
-                return;
-            }
-        }
-    }
-}
-
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn is_gpu_written(shadow_id: u64) -> bool {
-    if shadow_id == 0 {
-        return false;
-    }
-    for slot in &GPU_WRITTEN {
-        let cur = slot.load(Relaxed);
-        if cur == 0 {
-            return false;
-        }
-        if cur == shadow_id {
-            return true;
-        }
-    }
-    // Table saturated: conservatively treat as potentially GPU-written.
-    true
-}
-
 /// Since the last line: tables' constant buffers given in place, their bytes;
 /// copied as before because not in place/carded, because not on 16 bytes;
 /// title slots' constant buffers whose twin is a raw view; tables' constant

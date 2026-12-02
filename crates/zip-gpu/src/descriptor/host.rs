@@ -3312,7 +3312,7 @@ impl HostHeap {
     /// table flushes in 1–2 `CopyDescriptors` COM calls instead of `2 * n`.
     /// Single-probe fast path on `ListViews::made` hits; also returns `Some(View)`
     /// when the caller still needs `readable()` for this slot, avoiding a second
-    /// TLS borrow and HashMap lookup (`listed_view`).
+    /// TLS borrow and HashMap lookup.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_listed_into(
         &self,
@@ -3855,17 +3855,8 @@ impl HostHeap {
     /// with nothing copied: its raw twin a raw view of those bytes, which
     /// translated shaders read; the slot itself a constant buffer view where
     /// 256-byte aligned. Whether the twin was made (`false`: caller copies).
-    #[allow(dead_code)]
-    pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
-        // SAFETY: a live buffer.
-        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-        let Some(offset) = gpu.checked_sub(base) else {
-            return false;
-        };
-        self.constant_raw_at_known(index, buffer, gpu, offset, width, size)
-    }
-
-    /// [`HostHeap::constant_raw_at`] with pre-cached `offset` and `width` from `Shadow`,
+    ///
+    /// `offset` and `width` are the ones `Shadow` keeps,
     /// avoiding 2 COM calls per constant buffer (~46,000/frame).
     pub(crate) fn constant_raw_at_known(
         &self,
@@ -5798,7 +5789,7 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     if *unordered {
         Some(View::Unordered(texture, 0, words))
     } else {
-        crate::resource::want_level(texture as crate::object::This, crate::resource::first_mip(desc));
+        crate::resource::want_level_for_view(texture as crate::object::This, crate::resource::first_mip(desc));
         Some(View::Shader(texture, words))
     }
 }
@@ -7335,6 +7326,8 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    /// Never read: the views' memory, alive as long as this is.
+    #[allow(dead_code)]
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -7362,12 +7355,6 @@ impl ListViews {
             Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
-
-    #[allow(dead_code)]
-    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
-    }
 }
 
 thread_local! {
@@ -7387,16 +7374,6 @@ fn is_cpu_staged_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     }
     let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
     start != 0 && at.ptr >= start && at.ptr < end
-}
-
-/// The view the record `words` names, as this thread made it for `recording`.
-#[allow(dead_code)]
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
-    LIST_VIEWS.with(|views| {
-        let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
-    })
 }
 
 /// The card-backed shadow for a cached direct CBV record in `recording`.

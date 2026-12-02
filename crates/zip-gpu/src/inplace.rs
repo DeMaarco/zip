@@ -62,32 +62,6 @@ pub(crate) fn probe_level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("ZIP_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `ZIP_INPLACE=1` (any number but 0; unset: off): a window of title
-/// memory outside buffers that lies in private memory committed whole is
-/// not copied: a part of the title's allocation is opened as a host heap
-/// and the window is a buffer placed over it ([`place_window`]).
-///
-/// What it covers is private memory (`XMemVirtualAlloc`'s). View memory
-/// (the page pool) is turned down here: its section is made reserved,
-/// which the host refuses, and what a view shows changes when the title
-/// maps pages.
-///
-/// Title buffers are not placed here (a second stage, `2`, did that and is
-/// gone): a submission not yet run may write through such a buffer, and
-/// with the relay (`crate::host::relay`) the flights' rules know shader
-/// writes only by the ranges copies declare. Renderer port 1
-/// (`crate::port`) places those it covers.
-///
-/// shortcut: while a window is in place the title cannot decommit, free
-/// or protect its pages (the call fails with error 87; the probe shows
-/// it). The title's heaps are allocated once and kept, and nothing of the
-/// kind was seen; [`title_memory_freeing`] is there for the runtime to
-/// call before such a call once it takes them over.
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZIP_INPLACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).is_some_and(|n| n > 0))
-}
-
 /// The most title memory in place at once, in bytes
 /// (`ZIP_INPLACE_MB`, 4096): opening locks the pages into the PC's
 /// memory, also those the title never touched.
@@ -129,13 +103,32 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     Ok(Placed { buffer, heap, gpu, bias: start - at })
 }
 
+/// A window of title
+/// memory outside buffers that lies in private memory committed whole is
+/// not copied: a part of the title's allocation is opened as a host heap
+/// and the window is a buffer placed over it.
+///
+/// What it covers is private memory (`XMemVirtualAlloc`'s). View memory
+/// (the page pool) is turned down here: its section is made reserved,
+/// which the host refuses, and what a view shows changes when the title
+/// maps pages.
+///
+/// Title buffers are not placed here (a second stage, `2`, did that and is
+/// gone): a submission not yet run may write through such a buffer, and
+/// with the relay (`crate::host::relay`) the flights' rules know shader
+/// writes only by the ranges copies declare. Renderer port 1
+/// (`crate::port`) places those it covers.
+///
+/// shortcut: while a window is in place the title cannot decommit, free
+/// or protect its pages (the call fails with error 87; the probe shows
+/// it). The title's heaps are allocated once and kept, and nothing of the
+/// kind was seen; [`title_memory_freeing`] is there for the runtime to
+/// call before such a call once it takes them over.
+///
 /// Title memory `[start, start + len)` in place, for a window outside
-/// buffers, if [`on`] and the memory can be opened; `None` leaves the
-/// caller to make a copy, as before.
+/// buffers, if the memory can be opened; `None` leaves the caller to make
+/// a copy.
 pub(crate) fn place_window(start: u64, len: u64) -> Option<Placed> {
-    if !on() {
-        return None;
-    }
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
@@ -1261,9 +1254,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if on() {
-        say();
-    }
+    say();
     if probe_level() == 0 {
         return;
     }

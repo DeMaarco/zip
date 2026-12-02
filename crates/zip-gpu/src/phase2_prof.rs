@@ -277,16 +277,9 @@ pub(crate) mod lock {
     pub(crate) const L_VIEWS_R: usize = 10;
     pub(crate) const L_VIEWS_W: usize = 11;
     pub(crate) const L_HEAPS_R: usize = 12;
-    pub(crate) const L_HEAPS_W: usize = 13;
-    pub(crate) const L_LAND_POOL: usize = 14;
-    pub(crate) const L_LIST_IDLE: usize = 15;
     pub(crate) const L_WATCH_JR: usize = 16;
     pub(crate) const L_WATCH_JW: usize = 17;
-    pub(crate) const L_SHADOW_CARDED: usize = 18;
     pub(crate) const L_SHADOW_POOL: usize = 19;
-    pub(crate) const L_HOST_COPIED: usize = 20;
-    pub(crate) const L_MADE_LOCK: usize = 21;
-    pub(crate) const L_DESC_LIST_VIEWS: usize = 22;
     pub(crate) const COUNT: usize = 23;
 
     pub(crate) const NAMES: [&str; COUNT] = [
@@ -420,13 +413,6 @@ pub(crate) fn record_time(slot: usize, elapsed_us: u64) {
     if on() {
         TIMER_NS[slot].fetch_add(elapsed_us.saturating_mul(1000), Relaxed);
         TIMER_CALLS[slot].fetch_add(1, Relaxed);
-    }
-}
-
-#[inline(always)]
-pub(crate) fn add_calls(slot: usize, calls: u64) {
-    if on() {
-        TIMER_CALLS[slot].fetch_add(calls, Relaxed);
     }
 }
 

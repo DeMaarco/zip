@@ -1489,6 +1489,32 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 /// one go on showing it until that is done).
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
+    ask_level(this, first, |_| true);
+}
+
+/// [`want_level`] for a slot's view, which can show fewer levels: past the
+/// card's budget ([`GROWTH_STOPPED`]) the copy there stays, blurry, unless a
+/// free piece of a block in use holds the one with more. In an RX 7700 XT
+/// run (budget 10.5 GB, 2026-12-02) some 5,300 copies were replaced in the
+/// three minutes after the card reached its budget, with no look at the
+/// card, while it went from 0.06 to 0.58 GB over.
+#[cfg(windows)]
+pub(crate) fn want_level_for_view(this: This, first: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ask_level(this, first, |bytes| {
+        if !GROWTH_STOPPED.load(Relaxed) || !grow_budget() {
+            return true;
+        }
+        let fits = crate::pool::fits(bytes);
+        GROWTH_COUNTS[usize::from(fits)].fetch_add(1, Relaxed);
+        fits
+    });
+}
+
+/// [`want_level`]; `may_grow` says whether a copy of so many bytes may
+/// replace the one there.
+#[cfg(windows)]
+fn ask_level(this: This, first: u32, may_grow: impl FnOnce(u64) -> bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() || !held_only() {
         return;
@@ -1506,6 +1532,10 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     };
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
+        return;
+    }
+    // (Before `reduced` is cleared: the copy stays as it is.)
+    if !may_grow(grown_bytes(host.bytes, host.base, base_level(&r.desc, first))) {
         return;
     }
     // A copy made without its largest levels for want of room
@@ -1760,7 +1790,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => {
+                crate::pool::GROWING.set(r.host.grown.load(Relaxed));
+                let texture = host_texture(&r.desc.from_level(base), r.host.state, clear);
+                crate::pool::GROWING.set(false);
+                texture
+            }
         };
         let Some(texture) = texture else {
             // Only permanently mark `refused` when the GPU genuinely rejected
@@ -1862,7 +1897,45 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     let room = room_now(memory);
     // (For copies made without their largest levels: `want_level`.)
     LAST_ROOM.store(room, std::sync::atomic::Ordering::Relaxed);
+    if let Some([budget, used, ..]) = memory {
+        use std::sync::atomic::Ordering::Relaxed;
+        let was = GROWTH_STOPPED.load(Relaxed);
+        GROWTH_STOPPED.store(next_growth_stop(was, budget, used), Relaxed);
+    }
     room
+}
+
+/// Whether copies of textures are not replaced by ones with more levels now,
+/// but for those that fit what is free in the blocks ([`want_level_for_view`]).
+#[cfg(windows)]
+static GROWTH_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`GROWTH_STOPPED`] from what it was: on at the card's budget, off under
+/// 95 % of it, as it was in between. No budget (0) stops nothing.
+#[cfg(any(windows, test))]
+fn next_growth_stop(was: bool, budget: u64, used: u64) -> bool {
+    budget > 0 && (used >= budget || (was && used >= budget / 100 * 95))
+}
+
+/// Whether the copies views ask more levels of stay as they are past the
+/// card's budget (`ZIP_GROW_BUDGET=0`: replaced whatever the card holds, as
+/// before).
+#[cfg(windows)]
+fn grow_budget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIP_GROW_BUDGET").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: asks for more levels not granted as the card was at its
+/// budget, and those granted then, as a free piece of a block holds them.
+#[cfg(windows)]
+pub(crate) static GROWTH_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// At least the bytes of a copy from level `to` on, for one from level
+/// `from` on that takes `bytes`: each level more is four times the bytes.
+#[cfg(any(windows, test))]
+fn grown_bytes(bytes: u64, from: u32, to: u32) -> u64 {
+    bytes.saturating_mul(1u64 << (2 * from.saturating_sub(to)).min(62))
 }
 
 /// How many of a texture's largest levels a first upload may leave out when
@@ -5044,6 +5117,50 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Copies stop growing at the card's budget and go on under 95 % of it.
+    #[test]
+    fn copies_stop_growing_at_the_card_s_budget() {
+        assert!(!next_growth_stop(false, 10_000, 9_999));
+        assert!(next_growth_stop(false, 10_000, 10_000));
+        assert!(next_growth_stop(true, 10_000, 9_500));
+        assert!(!next_growth_stop(true, 10_000, 9_499));
+        assert!(!next_growth_stop(false, 10_000, 9_700));
+        assert!(!next_growth_stop(true, 0, 11_000));
+        assert_eq!(grown_bytes(64 << 10, 2, 0), 1 << 20);
+        assert_eq!(grown_bytes(64 << 10, 1, 1), 64 << 10);
+        assert_eq!(grown_bytes(1 << 40, 15, 0), u64::MAX);
+    }
+
+    /// An ask for more levels leaves the copy there as it is while it is
+    /// refused, and one granted replaces it.
+    #[cfg(windows)]
+    #[test]
+    fn a_stopped_ask_keeps_the_copy() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() {
+            return;
+        }
+        // 256x256 BC7, nine levels.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let texture = texture_at(at as u64, &desc).unwrap();
+        want_level(texture, 2);
+        let copy = host_copy(texture).unwrap();
+        assert_eq!(copy.base, 2);
+        let mut asked = 0;
+        ask_level(texture, 0, |bytes| {
+            asked = bytes;
+            false
+        });
+        assert!(asked >= whole, "{asked} for {whole}");
+        assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
+        ask_level(texture, 5, |_| panic!("the copy has that level"));
+        ask_level(texture, 0, |_| true);
+        assert_ne!(host_copy(texture).unwrap().serial, copy.serial);
     }
 
     /// The filler words of a placed texture's description change neither

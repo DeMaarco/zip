@@ -879,6 +879,7 @@ fn sweep() {
     } else {
         trim_upload_pool(upload_pool_budget());
     }
+    crate::shadow::spares::trim(crate::residency::critical_commit());
     if let Some([_, _, s_budget, s_used]) = mem
         && s_budget > 0
     {
@@ -3938,9 +3939,8 @@ static UNDER_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// the title's bytes there would reach the card a submission late.
 fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::Arc;
-    // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
-    let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    // Per copy, the ranges a flush can refresh.
+    let mut spans: Vec<(Arc<crate::shadow::Shadow>, RefreshRanges)> = Vec::new();
     // Where each copy is in it, if shaders may be writing it (none begins to
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
@@ -3950,13 +3950,12 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
             if let Step::Refresh(shadow, address, len) = step {
                 let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
                     shadow.writes_pending().then(|| {
-                        spans.push((shadow.clone(), *address, *address + *len));
+                        spans.push((shadow.clone(), RefreshRanges::default()));
                         spans.len() - 1
                     })
                 });
                 if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
+                    spans[i].1.add(*address, *address + *len);
                 }
             }
         }
@@ -3966,8 +3965,12 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 }
 
 fn filter_stale_spans(
-    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)>,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    let mut spans: Vec<_> = spans
+        .into_iter()
+        .flat_map(|(shadow, ranges)| ranges.spans().iter().map(|&(from, to)| (shadow.clone(), from, to)).collect::<Vec<_>>())
+        .collect();
     if late() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -4457,6 +4460,9 @@ impl RelayBack {
         }
     }
 }
+
+mod refresh_ranges;
+use refresh_ranges::RefreshRanges;
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
@@ -5019,6 +5025,7 @@ impl Host {
         trim_spare_chunks_to(0);
         trim_batch_buffers();
         trim_upload_pool(0);
+        crate::shadow::spares::trim(true);
         send::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
@@ -6701,11 +6708,11 @@ impl Host {
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
-        // (`ZIP_ASK_ONCE`): per copy, the span of its refreshed ranges.
+        // (`ZIP_ASK_ONCE`): per copy, the ranges a flush can refresh.
         // Fused with `stale_under_flights` scan in a single pass (PR #637).
         if crate::watch::once() {
-            let mut ranges: Vec<(usize, usize)> = Vec::new();
-            let mut stale_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            let mut asked: Vec<RefreshRanges> = Vec::new();
+            let mut stale_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)> = Vec::new();
             {
                 let _p2_wonce = crate::phase2_prof::span(crate::phase2_prof::t::SUB_WATCH_ONCE);
                 let mut seen: ByCopy<(Option<usize>, Option<usize>)> = ByCopy::default();
@@ -6719,11 +6726,11 @@ impl Host {
                             } else {
                                 let entry = *seen.entry(key).or_insert_with(|| {
                                     let a = shadow.asked_ahead().then(|| {
-                                        ranges.push((*address, *address + *len));
-                                        ranges.len() - 1
+                                        asked.push(RefreshRanges::default());
+                                        asked.len() - 1
                                     });
                                     let s = (behind && shadow.writes_pending()).then(|| {
-                                        stale_spans.push((shadow.clone(), *address, *address + *len));
+                                        stale_spans.push((shadow.clone(), RefreshRanges::default()));
                                         stale_spans.len() - 1
                                     });
                                     (a, s)
@@ -6732,17 +6739,16 @@ impl Host {
                                 entry
                             };
                             if let Some(i) = ask_i {
-                                let r = &mut ranges[i];
-                                *r = (r.0.min(*address), r.1.max(*address + *len));
+                                asked[i].add(*address, *address + *len);
                             }
                             if let Some(i) = stale_i {
-                                let s = &mut stale_spans[i];
-                                (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
+                                stale_spans[i].1.add(*address, *address + *len);
                             }
                         }
                     }
                 }
             }
+            let ranges: Vec<(usize, usize)> = asked.iter().flat_map(|r| r.spans().iter().copied()).collect();
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -9197,8 +9203,8 @@ mod wide_refresh_tests {
     }
 }
 
-/// A submission's refreshes not done yet, merged per buffer copy into the
-/// range that covers them: done before a step that writes title memory or
+/// A submission's refreshes not done yet, per buffer copy, in the
+/// ranges that cover them: done before a step that writes title memory or
 /// gives a range to shaders, and before the lists run.
 ///
 /// Also the textures brought up to date in the submission so far: most
@@ -9207,7 +9213,7 @@ mod wide_refresh_tests {
 /// once, it is checked again only after a step that writes title memory.
 #[derive(Default)]
 struct Batch {
-    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
@@ -9224,8 +9230,8 @@ struct Batch {
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
-    /// range (from, to) ([`Batch::refresh_ahead`]).
-    ahead: ByCopy<(usize, usize)>,
+    /// ranges of them ([`Batch::refresh_ahead`]).
+    ahead: ByCopy<RefreshRanges>,
     /// Hot 1-slot cache for the most recently hit `(copy_key, from, to)` in `ahead`,
     /// avoiding repeated HashMap lookups for consecutive `Step::Refresh` on the 174 MB heap.
     last_ahead: (usize, usize, usize),
@@ -9275,11 +9281,11 @@ fn refresh_front() -> bool {
 /// What a part refreshes of a copy it has given to its shaders stays where it
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
-fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
+fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, RefreshRanges)> {
     let mut at: ByCopy<usize> = ByCopy::default();
-    // (Copy, from, to), in the order they come, and the part that gave it to
+    // Copies and their ranges, in the order they come, and the part that gave each to
     // shaders last.
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut spans: Vec<(usize, RefreshRanges)> = Vec::new();
     let mut given: Vec<u32> = Vec::new();
     let (mut part, mut last) = (1, usize::MAX);
     for step in steps {
@@ -9290,20 +9296,19 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
                     last
                 } else {
                     *at.entry(copy).or_insert_with(|| {
-                        spans.push((copy, usize::MAX, 0));
+                        spans.push((copy, RefreshRanges::default()));
                         given.push(0);
                         spans.len() - 1
                     })
                 };
                 last = i;
                 if given[i] != part {
-                    let span = &mut spans[i];
-                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                    spans[i].1.add(from, to);
                 }
             }
             Touch::Write(copy) => {
                 let i = *at.entry(copy).or_insert_with(|| {
-                    spans.push((copy, usize::MAX, 0));
+                    spans.push((copy, RefreshRanges::default()));
                     given.push(0);
                     spans.len() - 1
                 });
@@ -9313,7 +9318,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
             Touch::Title | Touch::Nothing => {}
         }
     }
-    spans.retain(|s| s.1 < s.2);
+    spans.retain(|s| !s.1.spans().is_empty());
     spans
 }
 
@@ -9325,10 +9330,10 @@ const WIDE_PLAN_STEPS: usize = 4096;
 #[derive(Default)]
 struct ListFront {
     /// The copies it touches, in the order of their first touch, each with
-    /// the span its refreshes cover before the list's first write of it by
-    /// shaders (`usize::MAX, 0`: none) and whether it writes it: what
+    /// the ranges its refreshes cover before the list's first write of it by
+    /// shaders and whether it writes it: what
     /// [`join_fronts`] takes.
-    copies: Vec<(usize, usize, usize, bool)>,
+    copies: Vec<(usize, RefreshRanges, bool)>,
     /// A copy the list refreshes, by address.
     shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
     /// The textures to bring up to date, in order.
@@ -9360,11 +9365,11 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
     ListFront { copies, shadows, textures: staged }
 }
 
-/// Touches of one list, per copy in the order of their first touch: the span
+/// Touches of one list, per copy in the order of their first touch: the ranges
 /// of its refreshes before its first write, and whether it is written.
-fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize, bool)> {
+fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, RefreshRanges, bool)> {
     let mut at: ByCopy<usize> = ByCopy::default();
-    let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut copies: Vec<(usize, RefreshRanges, bool)> = Vec::new();
     let mut last = usize::MAX;
     for touch in touches {
         let (key, range) = match touch {
@@ -9377,16 +9382,16 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
             last
         } else {
             *at.entry(key).or_insert_with(|| {
-                copies.push((key, usize::MAX, 0, false));
+                copies.push((key, RefreshRanges::default(), false));
                 copies.len() - 1
             })
         };
         last = i;
         let c = &mut copies[i];
         match range {
-            Some((from, to)) if !c.3 => (c.1, c.2) = (c.1.min(from), c.2.max(to)),
+            Some((from, to)) if !c.2 => c.1.add(from, to),
             Some(_) => {}
-            None => c.3 = true,
+            None => c.2 = true,
         }
     }
     copies
@@ -9395,37 +9400,39 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
 /// [`front_spans`] of the lists whose parts are `lists` ([`fold_touches`]), a
 /// new part of the submission beginning at each of `parts`: the same spans,
 /// in the same order (`front_tests`).
-fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>, parts: &[usize]) -> Vec<(usize, usize, usize)> {
+fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, RefreshRanges, bool)]>, parts: &[usize]) -> Vec<(usize, RefreshRanges)> {
     let mut at: ByCopy<usize> = ByCopy::default();
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut spans: Vec<(usize, RefreshRanges)> = Vec::new();
     let mut given: Vec<u32> = Vec::new();
     let mut part = 1;
     for (n, copies) in lists.enumerate() {
         if parts.contains(&n) {
             part += 1;
         }
-        for &(key, from, to, written) in copies {
-            let i = *at.entry(key).or_insert_with(|| {
-                spans.push((key, usize::MAX, 0));
+        for (key, ranges, written) in copies {
+            let i = *at.entry(*key).or_insert_with(|| {
+                spans.push((*key, RefreshRanges::default()));
                 given.push(0);
                 spans.len() - 1
             });
             // What the list refreshes before it writes the copy counts unless
             // an earlier list of this part gave the copy to shaders.
-            if given[i] != part && from < to {
-                (spans[i].1, spans[i].2) = (spans[i].1.min(from), spans[i].2.max(to));
+            if given[i] != part {
+                for &(from, to) in ranges.spans() {
+                    spans[i].1.add(from, to);
+                }
             }
-            if written {
+            if *written {
                 given[i] = part;
             }
         }
     }
-    spans.retain(|s| s.1 < s.2);
+    spans.retain(|s| !s.1.spans().is_empty());
     spans
 }
 
 /// [`join_keys`] of the lists' parts, with their copies.
-fn join_fronts<F: std::borrow::Borrow<ListFront>>(fronts: &[F], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+fn join_fronts<F: std::borrow::Borrow<ListFront>>(fronts: &[F], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)> {
     let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
     for front in fronts {
         for (key, shadow) in &front.borrow().shadows {
@@ -9434,7 +9441,7 @@ fn join_fronts<F: std::borrow::Borrow<ListFront>>(fronts: &[F], parts: &[usize])
     }
     join_keys(fronts.iter().map(|f| f.borrow().copies.as_slice()), parts)
         .into_iter()
-        .filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to)))
+        .filter_map(|(key, ranges)| Some((shadows.remove(&key)?, ranges)))
         .collect()
 }
 
@@ -9471,7 +9478,7 @@ mod front_tests {
                         mine.push(Touch::Write(key));
                         whole.push(Touch::Write(key));
                     } else {
-                        let from = next(100);
+                        let from = next(4) * 2 * super::refresh_ranges::GAP + next(100);
                         let to = from + 1 + next(50);
                         mine.push(Touch::Refresh(key, from, to));
                         whole.push(Touch::Refresh(key, from, to));
@@ -9501,34 +9508,34 @@ enum Touch {
 }
 
 /// Of `steps`, up to the first that writes title memory: the copies given to
-/// shaders, each with the range its refreshes before that cover.
-fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    // (From, to, given to shaders.)
-    let mut spans: ByCopy<(usize, usize, bool)> = ByCopy::default();
+/// shaders, each with the ranges its refreshes before that cover.
+fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, RefreshRanges)> {
+    // (Ranges, given to shaders.)
+    let mut spans: ByCopy<(RefreshRanges, bool)> = ByCopy::default();
     for step in steps {
         match step {
             Touch::Refresh(copy, from, to) => {
-                let span = spans.entry(copy).or_insert((from, to, false));
-                if !span.2 {
-                    (span.0, span.1) = (span.0.min(from), span.1.max(to));
+                let (ranges, written) = spans.entry(copy).or_default();
+                if !*written {
+                    ranges.add(from, to);
                 }
             }
-            // (Not refreshed before: nothing of it is due.)
-            Touch::Write(copy) => {
-                if let Some(span) = spans.get_mut(&copy) {
-                    span.2 = true;
-                }
-            }
+            // (Not refreshed before: nothing of it is due, then or later.)
+            Touch::Write(copy) => spans.entry(copy).or_default().1 = true,
             Touch::Title => break,
             Touch::Nothing | Touch::Part => {}
         }
     }
-    spans.into_iter().filter(|(_, s)| s.2).map(|(copy, (from, to, _))| (copy, from, to)).collect()
+    spans
+        .into_iter()
+        .filter(|(_, (ranges, written))| *written && !ranges.spans().is_empty())
+        .map(|(copy, (ranges, _))| (copy, ranges))
+        .collect()
 }
 
 #[cfg(test)]
 mod written_spans_tests {
-    use super::{Touch, front_spans, split, written_spans};
+    use super::{RefreshRanges::One, Touch, front_spans, split, written_spans};
 
     #[test]
     fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
@@ -9554,7 +9561,7 @@ mod written_spans_tests {
             ]
             .into_iter(),
         );
-        assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
+        assert_eq!(found, [(1, One((10, 40))), (2, One((0, 5))), (4, One((7, 9)))]);
     }
 
     #[test]
@@ -9583,6 +9590,7 @@ mod written_spans_tests {
                 Refresh(1, 0, 100),
                 Write(3),
                 Refresh(3, 1, 2),
+                Write(3),
                 Refresh(4, 7, 9),
                 Write(4),
                 Title,
@@ -9590,8 +9598,8 @@ mod written_spans_tests {
             ]
             .into_iter(),
         );
-        found.sort_unstable();
-        assert_eq!(found, [(1, 10, 40), (4, 7, 9)]);
+        found.sort_unstable_by_key(|s| s.0);
+        assert_eq!(found, [(1, One((10, 40))), (4, One((7, 9)))]);
     }
 }
 
@@ -9641,10 +9649,10 @@ fn longest_first_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("ZIP_LONGEST_FIRST").is_none_or(|v| v != "0"))
 }
 
-/// `refreshes` (copy, from, to) longest first, with [`longest_first_on`].
-fn longest_first(refreshes: &mut [(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
+/// `refreshes` (copy, ranges) longest first, with [`longest_first_on`].
+fn longest_first(refreshes: &mut [(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)]) {
     if longest_first_on() && refreshes.len() > 2 {
-        refreshes.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
+        refreshes.sort_by_key(|r| std::cmp::Reverse(r.1.bytes()));
     }
 }
 
@@ -9657,10 +9665,7 @@ impl Batch {
             crate::phase2_prof::inc(crate::phase2_prof::c::BADD_HIT_LAST);
             return;
         }
-        if let Some(&(from, to)) = self.ahead.get(&key)
-            && from <= address
-            && end <= to
-        {
+        if let Some((from, to)) = self.ahead.get(&key).and_then(|ranges| ranges.covering(address, end)) {
             crate::phase2_prof::inc(crate::phase2_prof::c::BADD_HIT_AHEAD);
             self.last_ahead = (key, from, to);
             return;
@@ -9668,12 +9673,11 @@ impl Batch {
         crate::phase2_prof::inc(crate::phase2_prof::c::BADD_PUSHED);
         match self.index.get(&key) {
             Some(&at) => {
-                let r = &mut self.refreshes[at];
-                (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                self.refreshes[at].1.add(address, end);
             }
             None => {
                 self.index.insert(key, self.refreshes.len());
-                self.refreshes.push((shadow.clone(), address, end));
+                self.refreshes.push((shadow.clone(), RefreshRanges::One((address, end))));
             }
         }
     }
@@ -9693,16 +9697,14 @@ impl Batch {
         let Some(at) = self.index.remove(&key) else {
             return;
         };
-        let (shadow, from, to) = self.refreshes.swap_remove(at);
+        let (shadow, ranges) = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
-            Self::update(&shadow, from, to);
-        }
+        Self::update_ranges(&shadow, &ranges, crate::watch::light());
         #[cfg(feature = "diagnostics")]
         {
             let ns = started.elapsed().as_nanos() as u64;
@@ -9729,6 +9731,20 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+    }
+
+    /// [`Batch::update`] of each range of one copy, on one thread (a copy's
+    /// notes are its own: only different copies go side by side); those known
+    /// to copy nothing left out with `look`. Whether any was not.
+    fn update_ranges(shadow: &crate::shadow::Shadow, ranges: &RefreshRanges, look: bool) -> bool {
+        let mut updated = false;
+        for &(from, to) in ranges.spans() {
+            if !look || !shadow.nothing_new(from, to - from) {
+                Self::update(shadow, from, to);
+                updated = true;
+            }
+        }
+        updated
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -9842,7 +9858,7 @@ impl Batch {
         planning.next("refreshes in front: the spans");
         let spans: Vec<_> = front_spans(touches.into_iter())
             .into_iter()
-            .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
+            .filter_map(|(key, ranges)| Some((copies.remove(&key)?, ranges)))
             .collect();
         self.refresh_spans(spans, due, planning);
     }
@@ -9851,14 +9867,14 @@ impl Batch {
     /// front, and the textures `due`.
     fn refresh_spans(
         &mut self,
-        spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)>,
         due: Vec<std::sync::Arc<crate::texture::Staging>>,
         planning: crate::timeline::Span,
     ) {
         planning.end();
         self.front = true;
-        for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+        for (shadow, ranges) in &spans {
+            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, ranges.clone());
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -9878,14 +9894,14 @@ impl Batch {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            spans.retain_mut(|(shadow, ranges)| ranges.retain(|from, to| !shadow.nothing_new(from, to - from)));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1;
         if ahead {
             let _p2_rfa = crate::phase2_prof::span(crate::phase2_prof::t::RF_ASK_AHEAD);
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).flat_map(|r| r.1.spans().iter().copied()).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
@@ -9898,14 +9914,12 @@ impl Batch {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
+            let (shadow, ranges) = &spans[i];
+            let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
+            if !Self::update_ranges(shadow, ranges, many) {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
             }
-            let _p2_rfb = crate::phase2_prof::span(crate::phase2_prof::t::RF_BUF_UPD);
-            Self::update(shadow, *from, *to);
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9942,20 +9956,18 @@ impl Batch {
         }
         let due: Vec<_> = written_spans(touches.into_iter())
             .into_iter()
-            .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
+            .filter_map(|(key, ranges)| Some((copies.get(&key)?.clone(), ranges)))
             .collect();
-        for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+        for (shadow, ranges) in &due {
+            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, ranges.clone());
         }
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
-            }
+            let (shadow, ranges) = &due[i];
+            Self::update_ranges(shadow, ranges, true);
         });
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
@@ -10042,7 +10054,7 @@ impl Batch {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            self.refreshes.retain_mut(|(shadow, ranges)| ranges.retain(|from, to| !shadow.nothing_new(from, to - from)));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
@@ -10056,7 +10068,7 @@ impl Batch {
                 .refreshes
                 .iter()
                 .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
+                .flat_map(|r| r.1.spans().iter().copied())
                 .collect();
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -10074,28 +10086,29 @@ impl Batch {
                 let mut refreshes = std::mem::take(&mut self.refreshes);
                 longest_first(&mut refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
-
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                    let (shadow, ranges) = &refreshes[i];
+                    if !Self::update_ranges(shadow, ranges, refreshes.len() > FEW || beside) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
                     }
-                    Self::update(shadow, *from, *to);
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
                     .drain(..)
-                    .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
+                    .map(|(shadow, ranges)| {
+                        Box::new(move || {
+                            Self::update_ranges(&shadow, &ranges, false);
+                        }) as Box<dyn FnOnce() + Send>
+                    })
                     .collect();
                 crate::shadow::wide_run(jobs);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
-            for (shadow, from, to) in self.refreshes.drain(..) {
-                Self::update(&shadow, from, to);
+            for (shadow, ranges) in self.refreshes.drain(..) {
+                Self::update_ranges(&shadow, &ranges, false);
             }
         }
         if ahead {
@@ -11021,6 +11034,18 @@ impl Meter {
                     crate::resource::REDUCED_COUNTS[1].load(Ordering::Relaxed),
                     crate::resource::REDUCED_COUNTS[2].load(Ordering::Relaxed)
                 );
+                {
+                    let [kept, fitted] = [0, 1].map(|i| crate::resource::GROWTH_COUNTS[i].load(Ordering::Relaxed));
+                    let over = [0, 1, 2, 3, 4].map(|i| crate::pool::BLOCKS_OVER[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "textures at the card's budget, since the start (ZIP_GROW_BUDGET=0: copies grow whatever the card holds): {kept} asks for more levels left the copy as it was, {fitted} granted in a free piece of a block; 64 MiB blocks made past the budget: {} ahead, {} for copies with more levels, {} for bakes, {} for textures that can wait, {} for others",
+                        over[0],
+                        over[1],
+                        over[2],
+                        over[3],
+                        over[4]
+                    );
+                }
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!("{line}");
@@ -11214,16 +11239,11 @@ mod present_status_tests {
 }
 
 impl Host {
-    /// Shows `texture`, which is in `state` (a host state) and stays in it,
-    /// as frame `frame` (saved if captures are on). `None` if nothing was
-    /// shown; else, in diagnostics builds, whether the frame was black.
-    #[allow(dead_code)]
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame)
-    }
-
-    /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
-    /// over it (Series S two-plane presentation), and returns them to their states.
+    /// Shows `texture`, which is in `state` (a host state), as frame `frame`
+    /// (saved if captures are on), optionally alpha-compositing a second
+    /// `overlay` plane over it (Series S two-plane presentation), and returns
+    /// them to their states. `None` if nothing was shown; else, in diagnostics
+    /// builds, whether the frame was black.
     pub(crate) fn present_planes(
         &self,
         texture: &ID3D12Resource,
@@ -12520,6 +12540,28 @@ mod refresh_tests {
             batch.flush();
         }
         crate::watch::ask_once_end();
+    }
+
+    #[test]
+    fn a_refresh_of_two_far_ranges_leaves_what_lies_between() {
+        const GAP: usize = crate::host::refresh_ranges::GAP;
+        const FAR: usize = 2 * GAP;
+        const LEN: usize = FAR + PAGE;
+        let start = title(LEN, false);
+        let data = memory(LEN);
+        assert!(!data.is_null());
+        let shadow = Shadow::unbacked(start as u64, data, LEN as u64, false);
+        // SAFETY: committed memory of the test's own, LEN bytes each.
+        unsafe {
+            std::ptr::write_bytes(start as *mut u8, 0x5a, LEN);
+            std::ptr::write_bytes(data, 0xa5, LEN);
+        }
+        submission(&[(shadow.clone(), start, 32), (shadow.clone(), start + FAR, 32), (shadow, start + 16, 32)], 1);
+        // SAFETY: as above; the refreshes are done.
+        let bytes = unsafe { std::slice::from_raw_parts(data, LEN) };
+        assert_eq!(&bytes[..48], &[0x5a; 48]);
+        assert_eq!(&bytes[FAR..FAR + 32], &[0x5a; 32]);
+        assert!(bytes[PAGE..FAR - PAGE].iter().all(|&b| b == 0xa5));
     }
 
     /// Whatever is written where, by the title or by us, and whichever

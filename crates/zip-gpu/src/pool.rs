@@ -42,6 +42,41 @@ thread_local! {
     /// The last [`texture`] on this thread made no new block, the texture
     /// being one that can wait and the card at its budget ([`waits_for_room`]).
     static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The texture made now on this thread replaces one with fewer levels
+    /// (`crate::resource::want_level`).
+    pub(crate) static GROWING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The block asked for now on this thread is one made ahead.
+    static MAKING_AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Since the start: texture blocks made that took the card past its budget,
+/// by why: made ahead, for a copy with more levels, a bake, a texture that
+/// can wait, any other (a draw's now).
+pub(crate) static BLOCKS_OVER: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn note_block_over(memory: Option<[u64; 4]>) {
+    let Some([budget, used, ..]) = memory else { return };
+    if budget == 0 || used.saturating_add(BLOCK) <= budget {
+        return;
+    }
+    let why = if MAKING_AHEAD.get() {
+        0
+    } else if GROWING.get() {
+        1
+    } else if crate::texture::BAKING.get() {
+        2
+    } else if crate::texture::PICKING.get().is_some() {
+        3
+    } else {
+        4
+    };
+    BLOCKS_OVER[why].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Whether a block that holds something already has a free piece of `bytes`,
+/// so that a texture of that size takes none of the card's memory.
+pub(crate) fn fits(bytes: u64) -> bool {
+    on() && lock(&TEXTURES).fits(bytes)
 }
 
 /// Since the start: new texture blocks not made by [`waits_for_room`].
@@ -307,6 +342,9 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// The same for a block made ahead, which is put off without putting
+    /// off the block a texture needs.
+    retry_ahead_at: u64,
     rest: u64,
 }
 
@@ -316,7 +354,7 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_rest(most: usize, rest: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), unavailable: 0, spare: 0, most, retry_growth_at: 0, rest }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), unavailable: 0, spare: 0, most, retry_growth_at: 0, retry_ahead_at: 0, rest }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -397,10 +435,19 @@ impl<B: Clone> Pool<B> {
                 }
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-            if empty < ripe.ahead
-                && let Some(memory) = self.grow(now, &mut make)
-            {
-                self.add(memory, ripe.started);
+            // (Not through `grow`: a block made ahead that is refused, the
+            // card at its budget, puts off the next one made ahead, not the
+            // block a texture needs.)
+            if empty < ripe.ahead && now >= self.retry_growth_at && now >= self.retry_ahead_at {
+                MAKING_AHEAD.set(true);
+                let memory = make();
+                MAKING_AHEAD.set(false);
+                match memory {
+                    Some(memory) => {
+                        self.add(memory, ripe.started);
+                    }
+                    None => self.retry_ahead_at = now.saturating_add(500),
+                }
             }
         }
         let block = self.blocks[i].as_mut()?;
@@ -483,6 +530,17 @@ impl<B: Clone> Pool<B> {
         }
     }
 
+    fn fits(&self, bytes: u64) -> bool {
+        // (Pieces of textures lie at multiples of 64 KiB.)
+        const ALIGN: u64 = 64 << 10;
+        bytes <= BLOCK
+            && self.blocks.iter().flatten().any(|b| {
+                b.free_bytes >= bytes
+                    && !b.free.whole(BLOCK)
+                    && b.free.0.iter().any(|(&start, &size)| start.next_multiple_of(ALIGN) + bytes <= start + size)
+            })
+    }
+
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -539,7 +597,7 @@ impl Drop for StagingPiece {
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 /// `ZIP_STAGING_BAR=1`: staging blocks in resizable-BAR card memory (off by default).
-fn staging_bar() -> bool {
+pub(crate) fn staging_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("ZIP_STAGING_BAR").is_some_and(|v| v == "1"))
 }
@@ -675,28 +733,6 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         }
         left
     }
-}
-
-/// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (`ZIP_POOL_SMALL=1`; otherwise
-/// at multiples of 64 KiB, as every other texture).
-///
-/// The two device losses of the night of 2026-11-25 with the pool in the
-/// report (runs steps-ab2 and start-3) faulted in the same kind of texture:
-/// 256x256, block-compressed, 7 levels, placed at a 4 KiB multiple that is no
-/// 64 KiB one (offsets 0x406000 and 0x3fe6000 of their blocks), never used
-/// before, read by the card the moment its slot was made; the descriptor's
-/// base of both lies 0xa000 into the piece, on a 64 KiB multiple, and its
-/// first level of 32 KiB from there ends 0x2000 past the piece. Why the card
-/// faulted there is not proven; textures at 64 KiB multiples have none of
-/// that, for some memory (at most 60 KiB a small texture).
-fn small_placement() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("ZIP_POOL_SMALL") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ZIP_POOL_SMALL").is_some_and(|v| v != "0"))
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -863,23 +899,14 @@ pub(crate) unsafe fn texture(
     if !on() {
         return None;
     }
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
-    // each otherwise.
+    // At multiples of 64 KiB, small textures too: two device losses
+    // (2026-11-25, runs steps-ab2 and start-3) faulted in small textures
+    // placed at multiples of 4 KiB; why is not proven.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() && small_alignment_might_fit(&d) {
-        u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
-    } else {
-        0
-    };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    // A 0 alignment already asked for the default one: no second query.
-    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
-        d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
+    d.Alignment = 0;
+    // SAFETY: plain query.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     if info.SizeInBytes == u64::MAX {
         return None;
     }
@@ -888,7 +915,15 @@ pub(crate) unsafe fn texture(
         // (Asked only when no block has a piece for it: some fifteen times a
         // run.)
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if block_budget() && waits_for_room(speculative, crate::host::host().and_then(|h| h.video_memory())) {
+        let memory = crate::host::host().and_then(|h| h.video_memory());
+        // A block made ahead can always wait, whatever the texture whose
+        // piece was just cut: that texture has its piece, so nothing is
+        // noted as refused.
+        let ahead = MAKING_AHEAD.get();
+        if block_budget() && waits_for_room(speculative || ahead, memory) {
+            if ahead {
+                return None;
+            }
             REFUSED.set(true);
             let n = BLOCKS_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
@@ -916,6 +951,9 @@ pub(crate) unsafe fn texture(
         {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
+        }
+        if heap.is_some() {
+            note_block_over(memory);
         }
         heap
     })?;
@@ -955,54 +993,9 @@ pub(crate) unsafe fn texture(
     }
 }
 
-/// Rule out only descriptions that cannot use 4 KiB alignment. For the
-/// remaining cases the driver still decides, including its tile rounding.
-fn small_alignment_might_fit(d: &D3D12_RESOURCE_DESC) -> bool {
-    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-        || d.SampleDesc.Count != 1
-        || d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
-        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-    {
-        return false;
-    }
-    let Some((bytes, block)) = crate::resource::element(d.Format.0 as u32) else { return true };
-    // One slice is a lower bound even for arrays and volumes. Do not
-    // reject a small slice just because the complete array is large.
-    d.Width
-        .div_ceil(block)
-        .checked_mul(u64::from(d.Height).div_ceil(block))
-        .and_then(|blocks| blocks.checked_mul(bytes))
-        .is_some_and(|minimum| minimum <= u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn small_alignment_does_not_rule_out_large_arrays_of_small_slices() {
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-        let mut d = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 64,
-            Height: 64,
-            DepthOrArraySize: 128,
-            MipLevels: 1,
-            Format: DXGI_FORMAT(28),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        assert!(small_alignment_might_fit(&d), "the driver must still check array layout rounding");
-        d.Format = DXGI_FORMAT(0);
-        assert!(small_alignment_might_fit(&d), "unknown formats retain their old driver query");
-        d.Format = DXGI_FORMAT(28);
-        d.Width = u64::MAX;
-        assert!(!small_alignment_might_fit(&d));
-        d.Width = 64;
-        d.SampleDesc.Count = 4;
-        assert!(!small_alignment_might_fit(&d), "4 KiB alignment is never an MSAA alignment");
-    }
 
     #[test]
     fn reusable_bytes_exclude_reserved_and_resting_pieces() {
@@ -1102,6 +1095,19 @@ mod tests {
     }
 
     #[test]
+    fn a_texture_fits_only_a_free_piece_of_a_block_in_use() {
+        let mut pool = Pool::new(8);
+        assert!(!pool.fits(1 << 20), "no block");
+        let i = pool.add((), 0);
+        assert!(!pool.fits(1 << 20), "an empty block is not one in use");
+        let (piece, ..) = pool.take(BLOCK / 2, 1 << 16, 0, || Some(())).unwrap();
+        assert_eq!(piece.block, i);
+        assert!(pool.fits(BLOCK / 2));
+        assert!(!pool.fits(BLOCK / 2 + 1));
+        assert!(!pool.fits(u64::MAX));
+    }
+
+    #[test]
     fn ranges_are_cut_aligned_and_join_again() {
         let mut r = Ranges::new(1024);
         assert_eq!(r.take(100, 64), Some(0));
@@ -1130,6 +1136,34 @@ mod tests {
         assert!(!waits_for_room(false, card(11_200)));
         assert!(!waits_for_room(true, None));
         assert!(!waits_for_room(true, Some([0, 11_200 * MB, 0, 0])));
+    }
+
+    /// A block made ahead that is refused (the card at its budget) leaves
+    /// the texture its piece, and does not put off the block the next
+    /// texture needs.
+    #[test]
+    fn a_refused_block_ahead_puts_off_no_needed_block() {
+        let mut pool: Pool<u32> = Pool::new(2);
+        let ripe = Ripe { started: 0, finished: 0, ahead: 1 };
+        let (needed, ahead) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let mut make = || {
+            if MAKING_AHEAD.get() {
+                ahead.set(ahead.get() + 1);
+                None
+            } else {
+                needed.set(needed.get() + 1);
+                Some(needed.get())
+            }
+        };
+        assert!(pool.take_ripe(BLOCK, 1, 12, ripe, &mut make).is_some());
+        assert_eq!((needed.get(), ahead.get()), (1, 1));
+        // The block is full: the next texture needs one, the same moment.
+        assert!(pool.take_ripe(BLOCK, 1, 12, ripe, &mut make).is_some());
+        assert_eq!(needed.get(), 2);
+        // The block ahead is not asked for again for each texture.
+        assert_eq!(ahead.get(), 1);
+        assert!(pool.take_ripe(BLOCK, 1, 512, ripe, &mut make).is_some());
+        assert_eq!(ahead.get(), 2);
     }
 
     #[test]

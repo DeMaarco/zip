@@ -45,9 +45,11 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
-    /// A pass over the screen that a frame waited its whole budget for and
-    /// that was still not made: later frames wait [`screen_late_budget`].
-    screen_waited_out: AtomicBool,
+    /// A frame waited its whole budget for this pipeline and it was still
+    /// not made: later frames wait [`screen_late_budget`] for a pass over
+    /// the screen, and not at all for a compute pipeline that is not a
+    /// critical one ([`compute_wait_budget`]).
+    waited_out: AtomicBool,
     /// A compute pipeline (never graphics): once-only compute passes such as
     /// the character head blend-shape map (`61e54e90adccaf6a`) permanently lose
     /// their output for the session if dropped on first bind.
@@ -84,7 +86,7 @@ impl Pending {
         key_bytes.copy_from_slice(&digest.as_bytes()[..16]);
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
-            screen_waited_out: AtomicBool::new(false),
+            waited_out: AtomicBool::new(false),
             compute: graphics.is_none() && !shaders.is_empty(),
             shaders,
             graphics,
@@ -564,6 +566,26 @@ fn compute_late_budget() -> Duration {
     })
 }
 
+/// The budget for a compute dispatch: the whole one for a critical pass,
+/// `late` for the others (0: the whole one too), and none for one of the
+/// others that a frame has already waited its budget for in vain. The
+/// workers make the pipeline whether a frame waits or not, and the frame
+/// that ran out of budget dropped the dispatch all the same: one that comes
+/// again every frame only stopped the title each time. On a cold shader
+/// cache (an RX 7700 XT, 2026-12-02) one compute pipeline that took 11 s to
+/// make was waited for 400 ms in 17 frames one after the other, and 55 such
+/// waits of 400 ms fell in the first two and a half minutes (1.6 frames a
+/// second while they lasted).
+fn compute_wait_budget(critical: bool, waited_out: bool, full: Duration, late: Duration) -> Duration {
+    if critical || late.is_zero() {
+        full
+    } else if waited_out {
+        Duration::ZERO
+    } else {
+        full.min(late)
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let compute = p.compute && !compute_budget().is_zero();
@@ -579,19 +601,11 @@ fn wait(p: &Pending, frame: u64) {
                 .iter()
                 .any(|s| s.hash == "61e54e90adccaf6a"));
     let (bucket, budget, shared) = if compute {
-        let b = if critical_compute {
-            compute_budget()
-        } else {
-            let late = compute_late_budget();
-            if late.is_zero() {
-                compute_budget()
-            } else {
-                compute_budget().min(late)
-            }
-        };
+        let waited_out = p.waited_out.load(Ordering::Relaxed);
+        let b = compute_wait_budget(critical_compute, waited_out, compute_budget(), compute_late_budget());
         (2usize, b, !critical_compute && shared_budget())
     } else if screen {
-        let waited_out = p.screen_waited_out.load(Ordering::Relaxed);
+        let waited_out = p.waited_out.load(Ordering::Relaxed);
         (1usize, screen_wait_budget(waited_out, screen_budget(), screen_late_budget()), shared_budget())
     } else {
         (0usize, wait_budget(), shared_budget())
@@ -635,8 +649,8 @@ fn wait(p: &Pending, frame: u64) {
     waiting.end();
     // (Only a wait that had the whole budget: one that found the frame's
     // budget partly spent by another thread has not waited it out.)
-    if screen && left >= budget && waited >= left && p.made.get().is_none() {
-        p.screen_waited_out.store(true, Ordering::Relaxed);
+    if (screen || (compute && !critical_compute)) && left >= budget && waited >= left && p.made.get().is_none() {
+        p.waited_out.store(true, Ordering::Relaxed);
     }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -932,6 +946,20 @@ mod tests {
         assert_eq!(screen_wait_budget(true, full, Duration::ZERO), full);
         // Never more than the whole one.
         assert_eq!(screen_wait_budget(true, late, full), late);
+    }
+
+    #[test]
+    fn a_compute_pipeline_waited_out_once_is_not_waited_for_again() {
+        let (full, late) = (Duration::from_secs(10), Duration::from_millis(400));
+        assert_eq!(compute_wait_budget(false, false, full, late), late, "the first wait");
+        assert_eq!(compute_wait_budget(false, true, full, late), Duration::ZERO);
+        // A critical pass keeps the whole budget every time.
+        assert_eq!(compute_wait_budget(true, false, full, late), full);
+        assert_eq!(compute_wait_budget(true, true, full, late), full);
+        // 0: the whole budget every frame, as before.
+        assert_eq!(compute_wait_budget(false, true, full, Duration::ZERO), full);
+        // Never more than the whole one.
+        assert_eq!(compute_wait_budget(false, false, late, full), late);
     }
 
     #[test]

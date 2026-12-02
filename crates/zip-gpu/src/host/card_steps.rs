@@ -8,7 +8,8 @@ use std::sync::atomic::AtomicU64;
 use super::*;
 use crate::shadow::Shadow;
 
-/// The stage (`ZIP_CARD_STEPS`; off by default): `1` constant buffers
+/// The stage (`ZIP_CARD_STEPS`; `1` by default, `0`: off, every such step
+/// waits for the flights as before): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
 /// submission that depend on them. Only with the relay's second stage
@@ -78,9 +79,9 @@ use crate::shadow::Shadow;
 pub(super) fn stage() -> u32 {
     static STAGE: OnceLock<u32> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("ZIP_CARD_STEPS").ok().as_deref() {
-        Some("1") => 1,
+        Some("0") => 0,
         Some("2") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 

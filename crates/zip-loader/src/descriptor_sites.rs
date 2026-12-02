@@ -24,11 +24,6 @@
 //! before anything is written; a site whose bytes differ is left alone and
 //! said so (another build of the title).
 
-/// The cells the stubs read, `#[repr(C)]` in `zip-gpu`: the heap's first
-/// byte, its length in bytes (0: none, nothing is marked), the map of slots
-/// (a byte each), the map of chunks (a byte for 128 slots).
-pub const MARKS_LEN: usize = 32;
-
 /// A store of the title's to hook: the window's offset in the image, the
 /// store's offset in the window and its length, and the window's bytes.
 pub struct Site {
@@ -117,7 +112,7 @@ pub enum Hooked {
 }
 
 /// Hooks `sites` in the image of `size` bytes at `base`; the stubs read the
-/// cells at `marks` ([`MARKS_LEN`] bytes). What became of each, said in the
+/// cells at `marks` (32 bytes). What became of each, said in the
 /// log too.
 ///
 /// # Safety

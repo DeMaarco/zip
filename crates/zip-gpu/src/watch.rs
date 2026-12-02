@@ -2185,11 +2185,6 @@ fn publish_iter(pages: impl IntoIterator<Item = usize>) {
     }
 }
 
-#[allow(dead_code)]
-fn publish(pages: &[usize]) {
-    publish_iter(pages.iter().copied());
-}
-
 /// Whether placeholders are known for what they are (`ZIP_KNOWN_HOLES=0`:
 /// every hole is looked at at every asking, as before).
 ///
@@ -3927,24 +3922,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// next write to it an access violation nobody takes (`on_write` finds it
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
-/// Monotonic epoch bumped whenever title memory mappings are unmapped, freed,
-/// remapped, or split.
-static REMAP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// Current title-memory mapping epoch (`Acquire`).
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn remap_epoch() -> u64 {
-    REMAP_EPOCH.load(std::sync::atomic::Ordering::Acquire)
-}
-
-#[inline]
-fn bump_remap_epoch() {
-    REMAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-}
-
 pub fn title_memory_remapped(at: usize, len: usize) {
-    bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
     forget_holes(at, len);
     crate::texback::remapped(at, len);
@@ -3957,7 +3935,6 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
-    bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
     forget_holes(at, len);
     crate::texback::remapped(at, len);
@@ -3985,7 +3962,6 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    bump_remap_epoch();
     crate::host::card_steps::invalidate_mapped_range(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));

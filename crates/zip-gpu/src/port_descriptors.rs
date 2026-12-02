@@ -45,7 +45,7 @@ pub fn on() -> bool {
 }
 
 /// What the patched stores read (`zip_loader::descriptor_sites`,
-/// `MARKS_LEN` bytes): the heap's first byte, its length (0: none), the map
+/// 32 bytes): the heap's first byte, its length (0: none), the map
 /// of slots, the map of chunks of [`CHUNK`] slots.
 #[repr(C)]
 pub struct Marks {
@@ -644,7 +644,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Marks, chunks), 24);
     }
 
-    /// `zip_loader::descriptor_sites::MARKS_LEN` (no dependency on the loader).
+    /// The bytes `zip_loader::descriptor_sites` stubs read (no dependency on the loader).
     fn zip_loader_marks_len() -> usize {
         32
     }

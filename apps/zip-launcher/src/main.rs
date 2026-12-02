@@ -30,7 +30,7 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 24] = [
+const MANAGED_VARS: [&str; 22] = [
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
@@ -47,8 +47,6 @@ const MANAGED_VARS: [&str; 24] = [
     "ZIP_AMBIENT_REFLECT",
     "ZIP_DROP_LOG",
     "ZIP_DUMP_PSO",
-    "ZIP_INPLACE",
-    "ZIP_TEXTURE_STAGE_MS",
     "ZIP_WC_NO_BACK",
     "ZIP_WINDOW_MODE",
     "ZIP_KBM_PC",
@@ -62,22 +60,6 @@ const MANAGED_VARS: [&str; 24] = [
 const MOUSE_SENS_DEFAULT: f32 = 2.0;
 /// The most the sensitivity goes to in the window.
 const MOUSE_SENS_MAX: f32 = 10.0;
-/// What "Ajustes de rendimiento experimentales" sets: switches other forks
-/// measured as faster that are off here by default.
-/// - `ZIP_INPLACE=1`: windows of title memory in private memory read in
-///   place, not copied (Solarpancake/VIctory-7700XT, RX 7700 XT: the CPU's
-///   34.6 to 26.3 ms a frame).
-/// - `ZIP_TEXTURE_STAGE_MS=12`: the texture pass's time a frame, 250 ms
-///   here (EpicCrash05/victory-amd-6700xt: median frame 5 ms shorter;
-///   textures streamed in show some half a second later).
-///
-/// Not `ZIP_WC_NO_BACK=1` (it was one of them): what shaders write into
-/// write-combined title memory stays on the card, while the texture pass
-/// still reads its textures out of title memory and never asks that switch,
-/// so a texture the GPU writes there is uploaded with older bytes. With it,
-/// an RX 7700 XT run had many black textures (2026-12-01); it stays in
-/// [`MANAGED_VARS`], so one left in the environment is taken out.
-const FAST_VARS: [(&str, &str); 2] = [("ZIP_INPLACE", "1"), ("ZIP_TEXTURE_STAGE_MS", "12")];
 /// The most the ambient bounds go to in the window (multiples of the light
 /// around; 0: the title's own).
 const AMBIENT_BOUND_MAX: f32 = 8.0;
@@ -424,8 +406,8 @@ struct Settings {
     /// ([`keep_last_log`]).
     run_log: bool,
     log_level: LogLevel,
-    /// `ZIP_PANEL=1`: the F3 stats panel shown from the start (F3 still
-    /// hides and shows it while the game runs).
+    /// `ZIP_PANEL=1`: the F3 stats panel shown from the start (F3 then goes
+    /// through its detailed view, its compact one and none).
     stats_panel: bool,
     /// `ZIP_AMBIENT=1`: the stand-in for the indirect light the title traces
     /// rays for (without the ray-tracing builder they find nothing).
@@ -442,8 +424,6 @@ struct Settings {
     /// `ZIP_DUMP_PSO=<root>\cache\pso-dump`: each distinct description the
     /// title hands device methods 0x1c8 and 0x218 saved as a file.
     pso_dump: bool,
-    /// [`FAST_VARS`]: the experimental speed switches.
-    fast: bool,
     /// `ZIP_WINDOW_MODE=borderless`: the title's window covers its monitor
     /// without a frame from the start (F11 / Alt+Enter still switch).
     borderless: bool,
@@ -481,7 +461,6 @@ impl Default for Settings {
             ambient_reflect: 0.0,
             drop_log: false,
             pso_dump: false,
-            fast: false,
             borderless: false,
             kbm_pc: false,
             mouse_sens: MOUSE_SENS_DEFAULT,
@@ -956,9 +935,6 @@ impl Launcher {
         if s.pso_dump {
             env.push(("ZIP_DUMP_PSO", display(&self.pso_dump_dir())));
         }
-        if s.fast {
-            env.extend(FAST_VARS.iter().map(|&(name, value)| (name, value.to_owned())));
-        }
         if s.borderless {
             env.push(("ZIP_WINDOW_MODE", "borderless".to_owned()));
         }
@@ -1396,10 +1372,11 @@ impl Launcher {
                         .on_hover_text(
                             "Se conservan los logs de las 9 partidas anteriores: run.prev.log es el de la última, run.prev2.log el de la de antes, y así.",
                         );
-                    ui.checkbox(&mut s.stats_panel, "Mostrar el panel de estadísticas al arrancar (F3 lo oculta)")
+                    ui.checkbox(&mut s.stats_panel, "Mostrar el panel de estadísticas al arrancar (F3 cambia de vista)")
                         .on_hover_text(
-                            "FPS, gráfica de tiempo por fotograma, GPU/VRAM/RAM y CPU por núcleo \
-                             en la esquina superior izquierda (ZIP_PANEL=1).",
+                            "FPS, gráfica de tiempo por fotograma, CPU por núcleo, qué ocupa la VRAM y la RAM, \
+                             sensores de la gráfica y tiempos, en la esquina superior izquierda (ZIP_PANEL=1). \
+                             F3: vista detallada, compacta u oculta.",
                         );
                     ui.checkbox(&mut s.drop_log, "Registrar por qué se descartan dibujos (ZIP_DROP_LOG=1)")
                         .on_hover_text(
@@ -1415,26 +1392,6 @@ impl Launcher {
                              del juego: no los subas al repositorio.",
                         );
                 });
-                    ui.end_row();
-                });
-            },
-        );
-
-        section(
-            ui,
-            "Experimental",
-            |ui| {
-                options_grid(ui, "experimental", |ui| {
-                    ui.label("Rendimiento");
-                    ui.checkbox(&mut s.fast, "Ajustes de rendimiento experimentales")
-                        .on_hover_text(
-                            "Activa dos ajustes que otros forks midieron como más rápidos y que aquí \
-                             están apagados: leer la memoria del juego sin copiarla (ZIP_INPLACE=1) y \
-                             12 ms por fotograma para subir texturas en vez de 250 \
-                             (ZIP_TEXTURE_STAGE_MS=12; las texturas nuevas tardan algo más en verse). \
-                             Ya no incluye ZIP_WC_NO_BACK, que dejaba texturas en negro. \
-                             Pruébalo en una partida aparte y compara el log.",
-                        );
                     ui.end_row();
                 });
             },
@@ -2193,29 +2150,15 @@ mod tests {
         assert!(l.run_env().contains(&("ZIP_DROP_LOG", "1".to_owned())));
     }
 
+    /// `ZIP_WC_NO_BACK` left textures the GPU writes black (what shaders
+    /// write into write-combined title memory stayed on the card, and the
+    /// texture pass read older bytes): the launcher never sets it, and one
+    /// left in the environment is taken out.
     #[test]
-    fn the_experimental_speed_switches_go_together_and_only_when_asked() {
-        let mut l = launcher(Settings::default());
-        for (name, _) in FAST_VARS {
-            assert!(MANAGED_VARS.contains(&name), "{name}");
-            assert!(!l.run_env().iter().any(|(n, _)| *n == name), "{name}");
-        }
-        l.settings.fast = true;
-        let env = l.run_env();
-        for (name, value) in FAST_VARS {
-            assert!(env.contains(&(name, value.to_owned())), "{name}");
-        }
-    }
-
-    /// `ZIP_WC_NO_BACK` left textures the GPU writes black: the speed
-    /// switches never set it, and one left in the environment is taken out.
-    #[test]
-    fn the_speed_switches_leave_shader_writes_copied_back() {
-        let mut l = launcher(Settings { fast: true, ..Settings::default() });
+    fn shader_writes_stay_copied_back() {
+        let l = launcher(Settings::default());
         assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_WC_NO_BACK"));
         assert!(MANAGED_VARS.contains(&"ZIP_WC_NO_BACK"));
-        l.settings.fast = false;
-        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_WC_NO_BACK"));
     }
 
     #[test]
