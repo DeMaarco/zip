@@ -6054,8 +6054,12 @@ fn stamp(address: u64, len: u64) -> Option<Stamp> {
     CHANGES.stamp(address, len, found_scoped())
 }
 
-/// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+/// Answers a thread remembers: 4096 (`ZIP_FOUND_WIDE`, on; `0`: 1024, as
+/// before), a power of two. Taken when the thread first remembers one, and
+/// kept for it.
+fn found_most() -> usize {
+    if crate::toggled!("ZIP_FOUND_WIDE") { 4096 } else { 1024 }
+}
 
 /// An ask (address, bytes), the counts it was answered at, and the answer.
 type Found = (u64, u64, Stamp, std::sync::Weak<Shadow>);
@@ -6073,9 +6077,11 @@ fn quick_find() -> bool {
     crate::toggled!("ZIP_QUICK_FIND")
 }
 
-fn found_at(address: u64, len: u64) -> usize {
+/// Where an ask goes among `most` (a power of two, more than one).
+fn found_at(address: u64, len: u64, most: usize) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    // The hash's top bits: with 1024, the slot as before.
+    (h >> (64 - most.trailing_zeros())) as usize
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
@@ -6083,7 +6089,7 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let changed = stamp(address, len)?;
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
-        let (a, n, at, shadow) = f.get(found_at(address, len))?;
+        let (a, n, at, shadow) = f.get(found_at(address, len, f.len().max(2)))?;
         ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
@@ -6101,9 +6107,10 @@ fn remember(address: u64, len: u64, changed: Option<Stamp>, shadow: &Arc<Shadow>
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, (0, 0), std::sync::Weak::new()));
+            f.resize_with(found_most(), || (0, 0, (0, 0), std::sync::Weak::new()));
         }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        let at = found_at(address, len, f.len());
+        f[at] = (address, len, changed, Arc::downgrade(shadow));
     });
 }
 
@@ -6211,6 +6218,29 @@ mod found_tests {
         let on = c.stamp(scope(60), 64, true).unwrap();
         c.changed(scope(70), scope(70) + 64, false);
         assert_ne!(on, c.stamp(scope(60), 64, true).unwrap());
+    }
+
+    #[test]
+    fn asks_go_to_a_slot_among_as_many_as_there_are() {
+        let asks = (0..20_000u64).map(|i| (0x1_2340_0000 + i * 256, 64 + (i % 7) * 16));
+        for most in [1024, 4096] {
+            let mut used = vec![false; most];
+            for (a, n) in asks.clone() {
+                let at = found_at(a, n, most);
+                assert!(at < most);
+                used[at] = true;
+            }
+            assert!(used.iter().filter(|u| **u).count() > most * 9 / 10, "spread over {most}");
+        }
+        // With 1024, as before the switch.
+        for (a, n) in asks.take(500) {
+            let h = (a ^ n.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            assert_eq!(found_at(a, n, 1024), (h >> 54) as usize % 1024);
+        }
+        // Before a thread remembers anything: no slot to look in.
+        assert!(std::thread::spawn(|| FOUND.with(|f| f.borrow().is_empty()) && found(0x7ead_0000_0000_0000, 64).is_none())
+            .join()
+            .unwrap());
     }
 
     #[test]
