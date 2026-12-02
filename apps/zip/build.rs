@@ -1,8 +1,42 @@
 //! Link settings for the Windows executable.
 
 use std::path::PathBuf;
+use std::process::Command;
+
+/// What git says, or nothing (no git, or not a repository).
+fn git(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The commit this is built from, for the log's first line; `+local` with
+/// changes to the sources that are not in it.
+fn commit() {
+    const SOURCES: [&str; 4] = ["../../crates", "../../apps/zip", "../../Cargo.toml", "../../Cargo.lock"];
+    let mut status = vec!["status", "--porcelain", "--"];
+    status.extend(SOURCES);
+    let commit = git(&["rev-parse", "--short=8", "HEAD"]).map_or_else(
+        || "unknown".to_owned(),
+        |commit| match git(&status) {
+            Some(changes) if changes.is_empty() => commit,
+            _ => commit + "+local",
+        },
+    );
+    println!("cargo::rustc-env=ZIP_COMMIT={commit}");
+    for source in SOURCES {
+        println!("cargo::rerun-if-changed={source}");
+    }
+    // Written at every commit and checkout. (A file that is not there would
+    // have the executable built anew every time.)
+    if let Some(log) = git(&["rev-parse", "--git-path", "logs/HEAD"])
+        && std::path::Path::new(&log).exists()
+    {
+        println!("cargo::rerun-if-changed={log}");
+    }
+}
 
 fn main() {
+    commit();
     println!("cargo::rustc-check-cfg=cfg(agility_runtime)");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;

@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod agility;
+mod compare;
 mod fidelityfx;
 mod policy;
 mod runlog;
@@ -60,6 +61,17 @@ enum Cmd {
         /// The log. Default: `logs/run.log`, where the launcher writes it.
         path: Option<PathBuf>,
     },
+    /// Two runs' logs side by side: the last minute of play of each, and
+    /// what makes the comparison unfair.
+    Compare {
+        /// The earlier log. Default: `logs/run.prev.log`.
+        old: Option<PathBuf>,
+        /// The later log. Default: `logs/run.log`.
+        new: Option<PathBuf>,
+        /// Seconds of play compared, counted back from its end.
+        #[arg(long, default_value_t = 60.0)]
+        seconds: f64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -89,6 +101,10 @@ fn main() -> Result<()> {
         Cmd::Build { diag } => build(&root, diag),
         Cmd::Log { path } => {
             runlog::run(&path.unwrap_or_else(|| root.join("logs").join("run.log")))
+        }
+        Cmd::Compare { old, new, seconds } => {
+            let log = |path: Option<PathBuf>, name: &str| path.unwrap_or_else(|| root.join("logs").join(name));
+            compare::run(&log(old, "run.prev.log"), &log(new, "run.log"), seconds)
         }
     }
 }

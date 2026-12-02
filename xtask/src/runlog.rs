@@ -42,7 +42,7 @@ pub fn run(path: &Path) -> Result<()> {
 }
 
 /// Seconds since 1970 of a line's timestamp (UTC, as `zip` writes it).
-fn unix(line: &str) -> Option<f64> {
+pub(crate) fn unix(line: &str) -> Option<f64> {
     let mut date = line.get(..10)?.split('-');
     let mut part = || date.next()?.parse::<i64>().ok();
     let (y, m, d) = (part()?, part()?, part()?);
@@ -144,12 +144,12 @@ fn after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(rest[..end].trim_matches('"'))
 }
 
-fn num(line: &str, key: &str) -> Option<f64> {
+pub(crate) fn num(line: &str, key: &str) -> Option<f64> {
     after(line, key)?.parse().ok()
 }
 
 /// The number right before `key` (`"12.0 fps"` → 12.0).
-fn before(line: &str, key: &str) -> Option<f64> {
+pub(crate) fn before(line: &str, key: &str) -> Option<f64> {
     let head = &line[..line.find(key)?];
     head.rsplit(' ').next()?.parse().ok()
 }
@@ -175,12 +175,12 @@ fn message(line: &str) -> &str {
 }
 
 #[derive(Default)]
-struct Stats {
-    values: Vec<f64>,
+pub(crate) struct Stats {
+    pub(crate) values: Vec<f64>,
 }
 
 impl Stats {
-    fn push(&mut self, v: f64) {
+    pub(crate) fn push(&mut self, v: f64) {
         if v.is_finite() {
             self.values.push(v);
         }
@@ -188,7 +188,7 @@ impl Stats {
     fn mean(&self) -> f64 {
         self.values.iter().sum::<f64>() / self.values.len().max(1) as f64
     }
-    fn quantile(&self, q: f64) -> f64 {
+    pub(crate) fn quantile(&self, q: f64) -> f64 {
         let mut v = self.values.clone();
         v.sort_by(f64::total_cmp);
         v.get(((v.len().saturating_sub(1)) as f64 * q).round() as usize)

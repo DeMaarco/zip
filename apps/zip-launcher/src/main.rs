@@ -562,19 +562,31 @@ fn find_zip_builds(root: &Path) -> Vec<PathBuf> {
 }
 
 /// `path` without the `\\?\` that canonicalizing adds on Windows.
-/// The log of the run before, kept as `run.prev.log` when the next run
-/// starts: `zip` empties `run.log` as it opens it, and the log of a run
+/// The logs of the runs before, kept when the next run starts (the newest
+/// as `run.prev.log`, then `run.prev2.log` and so on,
+/// [`LOGS_KEPT`] of them): `zip` empties `run.log` as it opens it, and the log of a run
 /// that crashed is what is asked for after it, usually once the title has
 /// been started again (the crash reports are added to their file, not
-/// emptied, so they outlived the log that explains them). One is kept, and
-/// an empty log takes no one's place.
+/// emptied, so they outlived the log that explains them). An empty log takes
+/// no one's place.
 fn keep_last_log(logs: &Path) -> std::io::Result<()> {
     let log = logs.join("run.log");
     match std::fs::metadata(&log) {
-        Ok(m) if m.len() > 0 => std::fs::rename(&log, logs.join("run.prev.log")),
-        _ => Ok(()),
+        Ok(m) if m.len() > 0 => {}
+        _ => return Ok(()),
     }
+    let kept = |n: usize| logs.join(if n == 1 { "run.prev.log".to_owned() } else { format!("run.prev{n}.log") });
+    // Each a place further, the oldest first, up to the first free place (the
+    // last one's log goes). One that cannot be moved keeps those before it.
+    let free = (1..LOGS_KEPT).find(|&n| !kept(n).exists()).unwrap_or(LOGS_KEPT);
+    for n in (1..free).rev() {
+        std::fs::rename(kept(n), kept(n + 1))?;
+    }
+    std::fs::rename(&log, kept(1))
 }
+
+/// Logs of earlier runs kept: with the one being written, ten runs.
+const LOGS_KEPT: usize = 9;
 
 fn display(path: &Path) -> String {
     let text = path.display().to_string();
@@ -1382,8 +1394,7 @@ impl Launcher {
                     ui.vertical(|ui| {
                     ui.checkbox(&mut s.run_log, "Guardar el log de la ejecución en logs\\run.log")
                         .on_hover_text(
-                            "El log de la ejecución anterior se conserva en logs\\run.prev.log: si el \
-                             juego se cierra solo y lo vuelves a abrir, el log de esa partida sigue ahí.",
+                            "Se conservan los logs de las 9 partidas anteriores: run.prev.log es el de la última, run.prev2.log el de la de antes, y así.",
                         );
                     ui.checkbox(&mut s.stats_panel, "Mostrar el panel de estadísticas al arrancar (F3 lo oculta)")
                         .on_hover_text(
@@ -2036,14 +2047,31 @@ mod tests {
         keep_last_log(&logs).unwrap();
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the run that crashed\n");
         assert!(!log.exists(), "zip makes it anew");
-        // The next one takes its place.
+        // The next one takes its place, and it goes one further.
         std::fs::write(&log, "the run after\n").unwrap();
         keep_last_log(&logs).unwrap();
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the run after\n");
+        assert_eq!(std::fs::read_to_string(logs.join("run.prev2.log")).unwrap(), "the run that crashed
+");
         // An empty log (a run that never wrote) takes no one's place.
         std::fs::write(&log, "").unwrap();
         keep_last_log(&logs).unwrap();
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "the run after\n");
+        assert!(!logs.join("run.prev3.log").exists());
+        // The newest nine, newest first.
+        for n in 0..20 {
+            std::fs::write(&log, format!("run {n}
+")).unwrap();
+            keep_last_log(&logs).unwrap();
+        }
+        for n in 2..=LOGS_KEPT {
+            let text = std::fs::read_to_string(logs.join(format!("run.prev{n}.log"))).unwrap();
+            assert_eq!(text, format!("run {}
+", 20 - n));
+        }
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "run 19
+");
+        assert!(!logs.join(format!("run.prev{}.log", LOGS_KEPT + 1)).exists());
         std::fs::remove_dir_all(logs).unwrap();
     }
 
