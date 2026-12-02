@@ -166,6 +166,14 @@ fn build() -> [u8; BUILD_LEN] {
         if zip_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"ZIP_PORT_CBV=1");
         }
+        // Geometry programs (`ZIP_GEOMETRY_SHADERS=1`): with it a container
+        // whose program is one translates where it was refused, and the
+        // refusal may be cached. Only when on, as above: off, every
+        // translation is the same as without the switch (the title's
+        // 25,790 hash as before), so they keep their key.
+        if zip_shader::emit::geometry_shaders() {
+            bytes.extend_from_slice(b"ZIP_GEOMETRY_SHADERS=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
