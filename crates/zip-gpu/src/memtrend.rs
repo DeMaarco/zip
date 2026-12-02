@@ -37,7 +37,7 @@ pub(crate) fn start() {
 
 /// What holds memory now, in bytes (counts are the names ending in "#").
 fn sample() -> Vec<(&'static str, u64)> {
-    let mut out = Vec::with_capacity(20);
+    let mut out = Vec::with_capacity(36);
     if let Some((working, private, free, commit_left, ..)) = crate::host::ram_sample() {
         out.extend([
             ("private", private),
@@ -68,6 +68,7 @@ fn sample() -> Vec<(&'static str, u64)> {
         ("host textures", crate::resource::HOST_TEXTURES[1].load(Relaxed)),
         ("host textures#", crate::resource::HOST_TEXTURES[0].load(Relaxed)),
         ("texture blocks", pool_textures_mb * MB),
+        ("texture blocks free", crate::pool::texture_room()),
         ("staging blocks", pool_staging_mb * MB),
         ("shader containers", kept[1]),
         ("translations", kept[3]),
@@ -77,7 +78,36 @@ fn sample() -> Vec<(&'static str, u64)> {
         ("list upload buffers", alive[7]),
         ("host lists#", alive[0]),
     ]);
+    out.extend(textures());
     out
+}
+
+/// Whether the card's memory is held by textures that could go: the host
+/// copies of textures the title fills that are alive, how much of them
+/// nothing asked for in 10 and in 60 seconds, and what the sweep
+/// (`crate::resource::let_go_idle`) let go and what was made again since
+/// the start. A card at its budget with many idle bytes and few let go has
+/// copies something still holds (a list, a slot of the view heap); with few
+/// idle bytes the scene needs what is there.
+///
+/// The idle bytes are a walk of the texture table under its lock (about a
+/// millisecond for 18,000 textures), once a minute, on this thread.
+fn textures() -> [(&'static str, u64); 10] {
+    let kinds = |i: usize| crate::resource::KINDS[i].load(Relaxed);
+    let stale = |i: usize| crate::resource::STALE_GONE[i].load(Relaxed);
+    let [_, idle_10, idle_60] = crate::resource::idle_census();
+    [
+        ("title textures", kinds(1)),
+        ("title textures#", kinds(0)),
+        ("title textures idle 10 s", idle_10),
+        ("title textures idle 60 s", idle_60),
+        ("textures let go", kinds(3)),
+        ("textures let go#", kinds(2)),
+        ("textures made again", kinds(5)),
+        ("textures made again#", kinds(4)),
+        ("textures let go as their memory went", stale(1)),
+        ("textures let go as their memory went#", stale(0)),
+    ]
 }
 
 /// The line: every value now, then what grew since the first sample, the
