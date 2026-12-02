@@ -1,7 +1,7 @@
 //! Everything specific to the title: its container formats, build
 //! identities, and the hooks we place in its code (located by per-build
-//! offsets or byte-pattern signatures). What may and may not be stored here
-//! is defined in docs/asset-policy.md.
+//! offsets or byte-pattern signatures). What may be stored here is what
+//! `cargo xtask policy` lets through.
 
 pub mod sgd5;
 

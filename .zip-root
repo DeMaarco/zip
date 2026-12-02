@@ -2,4 +2,4 @@ This marker file identifies the root of the Zip source tree.
 
 Tools refuse to write game-derived output (caches, converted assets, prepared
 images, logs containing game data) anywhere below a directory that contains
-this file. See docs/asset-policy.md.
+this file (zip_core::ensure_outside_repo).

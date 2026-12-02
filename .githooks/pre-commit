@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rule #1 (docs/asset-policy.md): what is about to be committed passes the
+# Rule #1: what is about to be committed passes the
 # asset policy: allowed file types, under 640 KiB, text, no long hex or
 # base64 runs. Installed by `cargo xtask install-hooks`
 # (git config core.hooksPath .githooks).

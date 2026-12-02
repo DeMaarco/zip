@@ -304,7 +304,7 @@ fn learn(rip: usize, same: bool, can_look: bool) {
 static SITES_FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 
 /// `file`, if it is outside every source tree: its lines are places in the
-/// title's code (docs/asset-policy.md). Said once if not.
+/// title's code (game data). Said once if not.
 fn outside_repo(file: std::path::PathBuf) -> Option<std::path::PathBuf> {
     match zip_core::ensure_outside_repo(&file) {
         Ok(()) => Some(file),
