@@ -350,9 +350,9 @@ struct Lower<'a> {
     user_reads: BTreeMap<u32, UserData>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
-    /// The loads of cube array descriptors ([`cube`]), found at the first
-    /// image access that asks.
-    cube_arrays: Option<HashSet<Site>>,
+    /// The cube array descriptors ([`cube`]), found at the first image
+    /// access that asks.
+    cube_arrays: Option<cube::CubeArrays>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
@@ -12312,15 +12312,24 @@ impl<'a> Lower<'a> {
             }
             // A level query takes no array slice (the code may pass anything
             // there, e.g. an unwritten register; DXIL wants it undefined).
-            // (A cube's takes its face: the host's direction is all three.)
-            let read = if op == 81 && kind != 5 && kind != 9 {
-                spatial
-            } else {
-                coords
+            // A cube's takes its face (the host's direction is all three)
+            // where the code wrote one; which face does not change the level,
+            // so face 0 stands in where it did not.
+            let cube_lod = op == 81 && (kind == 5 || kind == 9);
+            let read = match op {
+                81 if cube_lod => 2,
+                81 => spatial,
+                _ => coords,
             };
             for (k, slot) in cs.iter_mut().enumerate().take(read) {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
+            }
+            if cube_lod {
+                cs[2] = match addr_packed(self, coord_base, 2) {
+                    Ok(x) => to_float(self, x),
+                    Err(_) => self.s.m.f32(0),
+                };
             }
             self.cube_coords(kind, &mut cs, op == 81);
             if *unorm {

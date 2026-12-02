@@ -302,3 +302,172 @@ fn switched_off_stays_a_2d_array() {
         "the switch keeps the old translation"
     );
 }
+
+/// The kinds the image accesses of `native` are lowered with, the
+/// compiler's notes `kinds` given.
+fn kinds_taken(native: &NativeProgram, kinds: Vec<(u32, u8)>) -> Vec<u32> {
+    super::lower::cube::KINDS_TAKEN.with_borrow_mut(Vec::clear);
+    super::lower::with_view_kinds(kinds, || build_compute_shader(native)).unwrap();
+    super::lower::cube::KINDS_TAKEN.take()
+}
+
+/// One `s_load_dwordx16` that brings a cube array's descriptor (dwords
+/// 0-7) and a 2D array's (8-15), both read as 2D arrays: the cube array's
+/// sample with the face the compiler makes, the 2D array's with a plain
+/// slice.
+fn merged_load_program() -> NativeProgram {
+    let mut words = vec![
+        0xBE81_0380,
+        0xBE83_0380, // s1, s3 = 0 (upper halves of the tables)
+        0xF410_0400,
+        0xFA00_0000, // cube array and 2D array SRVs to s[16:31] from s[0:1]
+        0xF408_0300,
+        0xFA00_0040, // raw output UAV to s[12:15] from s[0:1]+64
+        0xF408_0801,
+        0xFA00_0000, // sampler to s[32:35] from s[2:3]
+    ];
+    words.extend(vop1("v_mov_b32", 15, 128, None)); // v15 = 0: output offsets
+    for (k, x) in [1.0f32, 0.25, -0.1].iter().enumerate() {
+        words.extend(vop1("v_mov_b32", 3 + k as u32, LITERAL, Some(x.to_bits())));
+    }
+    let d = [v(3), v(4), v(5)];
+    words.extend(vop3("v_cubesc_f32", 0, d, 0));
+    words.extend(vop3("v_cubetc_f32", 1, d, 0));
+    words.extend(vop3("v_cubeid_f32", 2, d, 0));
+    words.extend(vop2("v_mac_f32", 2, LITERAL, 6, Some(8.0f32.to_bits())));
+    // image_sample_lz v10, v[0:2], s[16:23], s[32:35] dmask:0x1 dim:2D_ARRAY
+    words.extend([0xF000_0128 | 0x27 << 18, 0x0104_0A00]);
+    for (k, x) in [0.5f32, 0.5, 1.0].iter().enumerate() {
+        words.extend(vop1("v_mov_b32", 20 + k as u32, LITERAL, Some(x.to_bits())));
+    }
+    // image_sample_lz v11, v[20:22], s[24:31], s[32:35] dmask:0x1 dim:2D_ARRAY
+    words.extend([0xF000_0128 | 0x27 << 18, 0x0106_0B14]);
+    // buffer_store_dword v10 / v11, v15, s[12:15], 0 offen offset:0 / 4
+    words.extend([0xE070_1000, 0x8003_0A0F, 0xE070_1004, 0x8003_0B0F]);
+    words.push(0xBF81_0000); // s_endpgm
+    let mut native = program(&[], true);
+    native.vgprs = 24;
+    native.used[1].table_offset_dwords = 16;
+    native.code = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    native
+}
+
+/// A load that brings two descriptors is decided descriptor by descriptor:
+/// the cube array's access is a cube array's, the 2D array's stays a 2D
+/// array's, whatever notes the load has that cannot be told apart (both
+/// orders of a cube array and a 2D array note, one note alone).
+#[test]
+fn a_merged_load_keeps_each_descriptor_its_own_kind() {
+    let native = merged_load_program();
+    for notes in [
+        vec![],
+        vec![(8, 9), (8, 7)],
+        vec![(8, 7), (8, 9)],
+        vec![(8, 9)],
+        vec![(8, 7)],
+    ] {
+        assert_eq!(
+            kinds_taken(&native, notes.clone()),
+            [9, 7],
+            "notes {notes:?}"
+        );
+    }
+    // Notes for both descriptors that agree decide the load.
+    assert_eq!(kinds_taken(&native, vec![(8, 7), (8, 7)]), [7, 7]);
+    assert_eq!(kinds_taken(&native, vec![(8, 9), (8, 9)]), [9, 9]);
+}
+
+/// A pixel program with `TextureCubeArray.CalculateLevelOfDetail` as the
+/// compiler writes it (a 2D-array `image_get_lod` through the cube array's
+/// descriptor, noted as one), with the face register written or not.
+fn level_query(face: Option<f32>) -> Result<Vec<u8>, crate::ShaderError> {
+    use super::container::SigElement;
+    use crate::{io, ir, resource, structure};
+    let mut words = vec![
+        0xBE81_0380u32,
+        0xBE83_0380, // s1, s3 = 0 (upper halves of the tables)
+        0xF40C_0400,
+        0xFA00_0000, // cube array SRV to s[16:23] from s[0:1]
+        0xF408_0601,
+        0xFA00_0000, // sampler to s[24:27] from s[2:3]
+    ];
+    for (reg, value) in [1.25f32, 1.5].into_iter().chain(face).enumerate() {
+        words.extend(vop1(
+            "v_mov_b32",
+            reg as u32,
+            LITERAL,
+            Some(value.to_bits()),
+        ));
+    }
+    words.extend([
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        // image_get_lod v[10:11], v[0:2], s[16:23], s[24:27] dmask:0x3 dim:2D_ARRAY
+        0xF000_0328 | (0x60 << 18),
+        0x00C4_0A00,
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xF800_180F,
+        0x0B0A_0B0A, // exp mrt0, v10, v11, v10, v11 done vm
+        0xBF81_0000,
+    ]);
+    let mut native = program(&[], true);
+    native.stage = HwStage::Ps;
+    native.vgprs = 12;
+    native.used.remove(1);
+    native.io = StageIo::Ps {
+        inputs: vec![],
+        input_addr: 0,
+        db_shader_control: 0,
+        patches: vec![],
+    };
+    native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let target = SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    super::lower::cube::KINDS_TAKEN.with_borrow_mut(Vec::clear);
+    let lowered = super::lower::with_view_kinds(vec![(8, 9)], || {
+        super::lower::lower(&super::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    })?;
+    assert_eq!(
+        super::lower::cube::KINDS_TAKEN.take(),
+        [9],
+        "a cube array's level query"
+    );
+    if let Ok(mut v) =
+        super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+    {
+        v.validate(&mut lowered.dxil.clone())
+            .expect("the level query validates");
+    }
+    Ok(lowered.dxil)
+}
+
+/// A cube array's level query translates whether the code wrote the face
+/// register or not (the level does not depend on the face).
+#[test]
+fn a_cube_array_level_query_with_or_without_its_face() {
+    level_query(Some(9.0)).expect("the face written");
+    level_query(None).expect("the face unwritten");
+}

@@ -28,6 +28,43 @@ thread_local! {
 thread_local! {
     /// A test's choice for [`cube_arrays_on`], for its thread only.
     pub(crate) static TEST_CUBE_ARRAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The resource kind [`Lower::cube_array_kind`] gave each image access,
+    /// in the order they were lowered, for a test to read.
+    pub(crate) static KINDS_TAKEN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The program's cube array descriptors ([`Lower::cube_array`]).
+#[derive(Debug, Default)]
+pub(super) struct CubeArrays {
+    /// What the compiler's notes say of a load's descriptors, where they say
+    /// it of every descriptor the load brings ([`load_note`]).
+    noted: HashMap<Site, bool>,
+    /// The descriptors (load, first dword) some 2D-array access reads with
+    /// an address the cube face makes.
+    by_code: HashSet<(Site, u8)>,
+}
+
+/// What the texture notes at one load (DXIL resource kinds 1-9) say of all
+/// its descriptors: `Some(true)` cube arrays, `Some(false)` none is one, or
+/// `None` where they cannot be pinned to descriptors. The notes give each
+/// descriptor's register, not where in the load it sits, so a load that
+/// brings more than one descriptor (`s_load_dwordx16`: two) is only decided
+/// by them when every descriptor has a note and the notes agree; otherwise
+/// the code decides, descriptor by descriptor.
+fn load_note(dwords: u32, kinds: &[u8]) -> Option<bool> {
+    let textures: Vec<u8> = kinds
+        .iter()
+        .copied()
+        .filter(|k| (1..=9).contains(k))
+        .collect();
+    let cube = textures
+        .iter()
+        .all(|&k| k == crate::native::KIND_TEXTURE_CUBE_ARRAY);
+    let none = textures
+        .iter()
+        .all(|&k| k != crate::native::KIND_TEXTURE_CUBE_ARRAY);
+    let descriptors = (dwords / 8).max(1) as usize;
+    (!textures.is_empty() && (cube || none) && textures.len() >= descriptors).then_some(cube)
 }
 
 /// Whether `v` is a cube face as the console compiler computes one for a
@@ -114,11 +151,14 @@ impl Lower<'_> {
             || name.starts_with("image_gather")
             || name == "image_get_resinfo"
             || name == "image_get_lod";
-        if kind == 7 && !uav && read && self.cube_array(src) {
+        let kind = if kind == 7 && !uav && read && self.cube_array(src) {
             9
         } else {
             kind
-        }
+        };
+        #[cfg(test)]
+        KINDS_TAKEN.with_borrow_mut(|k| k.push(kind));
+        kind
     }
 
     /// A sample's coordinates as the host takes them, for a cube (kind 5)
@@ -168,9 +208,10 @@ impl Lower<'_> {
     /// read through those.
     ///
     /// A descriptor is a cube array's when the compiler's notes say so for
-    /// the load it comes from ([`with_view_kinds`]), or when some 2D-array
-    /// access through it takes an address the face makes (`v_cubeid`, alone
-    /// or plus 8 × something); a note of another kind says it is not.
+    /// the load it comes from ([`with_view_kinds`], [`load_note`]), or when
+    /// some 2D-array access through it (the same dwords of the same load)
+    /// takes an address the face makes (`v_cubeid`, alone or plus 8 ×
+    /// something); notes of other kinds say it is not.
     fn cube_array(&mut self, src: &Source) -> bool {
         if !cube_arrays_on() {
             return false;
@@ -178,35 +219,40 @@ impl Lower<'_> {
         if self.cube_arrays.is_none() {
             self.cube_arrays = Some(self.find_cube_arrays());
         }
-        let set = self.cube_arrays.as_ref().expect("just made");
-        src.leaves()
-            .iter()
-            .any(|l| matches!(l, Source::Loaded { load, .. } if set.contains(load)))
+        let found = self.cube_arrays.as_ref().expect("just made");
+        src.leaves().iter().any(|l| match l {
+            Source::Loaded { load, first } => match found.noted.get(load) {
+                Some(&cube) => cube,
+                None => found.by_code.contains(&(*load, *first)),
+            },
+            _ => false,
+        })
     }
 
-    fn find_cube_arrays(&self) -> HashSet<Site> {
+    fn find_cube_arrays(&self) -> CubeArrays {
         let p = self.x.p;
         let kinds = VIEW_KINDS.with_borrow(Clone::clone);
         let mut defs: HashMap<Value, &Inst> = HashMap::new();
-        let mut noted: HashMap<Site, u8> = HashMap::new();
+        let mut found = CubeArrays::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {
                     defs.insert(v, inst);
                 }
-                if inst.name().starts_with("s_load_dword")
-                    && let Some(&(_, kind)) =
-                        kinds.iter().find(|k| k.0 as usize == inst.machine.offset)
-                {
-                    noted.insert((b, i), kind);
+                let name = inst.name();
+                if let Some(width) = name.strip_prefix("s_load_dword") {
+                    let dwords = width.strip_prefix('x').map_or(Some(1), |n| n.parse().ok());
+                    let at: Vec<u8> = kinds
+                        .iter()
+                        .filter(|k| k.0 as usize == inst.machine.offset)
+                        .map(|k| k.1)
+                        .collect();
+                    if let Some(cube) = dwords.and_then(|d| load_note(d, &at)) {
+                        found.noted.insert((b, i), cube);
+                    }
                 }
             }
         }
-        let mut found: HashSet<Site> = noted
-            .iter()
-            .filter(|(_, k)| **k == crate::native::KIND_TEXTURE_CUBE_ARRAY)
-            .map(|(s, _)| *s)
-            .collect();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 let Fields::Image {
@@ -229,18 +275,13 @@ impl Lower<'_> {
                 }
                 if let Some(src) = self.descriptors.get(&((b, i), false)) {
                     for leaf in src.leaves() {
-                        if let Source::Loaded { load, .. } = leaf {
-                            found.insert(*load);
+                        if let Source::Loaded { load, first } = leaf {
+                            found.by_code.insert((*load, *first));
                         }
                     }
                 }
             }
         }
-        found.retain(|s| {
-            noted
-                .get(s)
-                .is_none_or(|&k| k == crate::native::KIND_TEXTURE_CUBE_ARRAY)
-        });
         found
     }
 
