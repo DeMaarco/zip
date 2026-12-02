@@ -192,10 +192,12 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let mut starting = Starting(Some(copy.clone()));
     let prev = super::PICKING.replace(Some(there));
-    let staging = super::staging(resource, &copy, first);
+    let staging = super::staging(resource, &copy, first, false);
     super::PICKING.set(prev);
+    // Not one detiled by the card (`crate::detile`): its buffer holds the
+    // tiled memory, and a copy queue runs no shaders.
     let Some(staging) = staging.filter(|s| {
-        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed) && s.gpu.is_none()
     }) else {
         return turned_down();
     };

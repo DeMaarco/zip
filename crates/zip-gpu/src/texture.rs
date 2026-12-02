@@ -3,7 +3,10 @@
 //! atlases. Such a texture lives in console memory in its tiled layout;
 //! before a submission samples its host copy, the memory is detiled into a
 //! staging buffer when its content changed, and the staging buffer is
-//! copied into the host texture.
+//! copied into the host texture. The card does the detiling where it can
+//! (`crate::detile`): the memory goes into the staging buffer as it is and
+//! the list's prelude detiles it before the copy; the processor detiles
+//! the others (XOR modes, MSAA) and with `ZIP_GPU_DETILE=0`.
 //!
 //! "Changed" means a page of the memory was written since the last detiling
 //! ([`crate::watch`]), in write-watched memory; in physical-page views,
@@ -84,6 +87,14 @@ pub(crate) struct Staging {
     /// others), and what that was judged by ([`Staging::judgement`]).
     detiled: std::sync::atomic::AtomicU32,
     judged: [std::sync::atomic::AtomicU64; 2],
+    /// Detiled by the card (`crate::detile`): the buffer holds the
+    /// texture's memory as it is, then the plan's tables, and the list's
+    /// prelude detiles it. `None`: the buffer holds the linear rows,
+    /// detiled by the processor.
+    gpu: Option<crate::detile::Plan>,
+    /// With `gpu`: the levels that were the title's at the last refresh
+    /// (a bit a level; zeros for the others).
+    gpu_held: std::sync::atomic::AtomicU32,
     /// For such a texture: when an upload last left a held level without
     /// tiles (`crate::host::moment`, never 0; 0: none did). The upload is
     /// recorded again about a second later if the card has room by then
@@ -861,7 +872,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     ahead::listed(&copy);
-    let Some(staging) = staging(resource, &copy, first) else {
+    let Some(staging) = staging(resource, &copy, first, true) else {
         return;
     };
     use std::sync::atomic::Ordering::Relaxed;
@@ -993,6 +1004,27 @@ impl PreludeUpload {
                 crate::texlate::whole(self.resource);
             }
         }
+        // Detiled by the card (`crate::detile`): the subresources are then in
+        // a buffer of the card's, at their footprints' offsets. Without that
+        // buffer the staging buffer holds tiled bytes, not rows: nothing is
+        // copied, and the next list's prelude tries again.
+        let card = match &self.staging.gpu {
+            Some(plan) => {
+                // SAFETY: a live buffer.
+                let at = unsafe { self.staging.buffer.GetGPUVirtualAddress() } + self.staging.base;
+                let held = self.staging.gpu_held.load(std::sync::atomic::Ordering::Relaxed);
+                let Some(scratch) = crate::detile::record(host_list, cmd_list, at, plan, held) else {
+                    self.staging.dirty.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                };
+                Some(scratch)
+            }
+            None => None,
+        };
+        let (source, base) = match &card {
+            Some(scratch) => (scratch, 0),
+            None => (&self.staging.buffer, self.staging.base),
+        };
         // The staging buffer lives as long as `self.staging`, which the list's
         // deferred steps hold until the list is reset after GPU completion.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
@@ -1006,17 +1038,20 @@ impl PreludeUpload {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&self.staging.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(source) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: self.staging.base + footprint.Offset,
+                        Offset: base + footprint.Offset,
                         ..*footprint
                     },
                 },
             };
             // SAFETY: an open prelude list; both locations name live resources.
             unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        if let Some(scratch) = &card {
+            crate::detile::copied(cmd_list, scratch);
         }
     }
 }
@@ -1588,6 +1623,18 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        if self.gpu.is_some() {
+            if !self.stage_for_card(tiled, held) {
+                return false;
+            }
+            if let Some(judged) = judged {
+                self.judged[0].store(judged[0], Relaxed);
+                self.judged[1].store(judged[1], Relaxed);
+                self.detiled.store(held, Relaxed);
+            }
+            self.dirty.store(true, Release);
+            return true;
+        }
         let parts = self.footprints.iter().zip(&self.rows).enumerate().map(
             |(i, (footprint, &rows))| {
                 let (mip, slice) = self.part(i);
@@ -1615,6 +1662,35 @@ impl Staging {
             self.detiled.store(held, Relaxed);
         }
         self.dirty.store(true, Release);
+        true
+    }
+
+    /// [`Staging::detile`] for the card (`crate::detile`): every level that
+    /// is the title's is checked as the processor's detiling checks it,
+    /// then the memory goes into the staging buffer as it is (before the
+    /// plan's tables); the list's prelude detiles it.
+    fn stage_for_card(&self, tiled: &[u8], held: u32) -> bool {
+        let len = tiled.len().min(self.read);
+        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            let (mip, slice) = self.part(i);
+            if mip < 32 && held & (1 << mip) == 0 {
+                continue;
+            }
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let depth_pitch = pitch * rows as usize;
+            // The card writes whole rows (the scratch buffer holds them).
+            let linear = depth_pitch * f.Depth as usize;
+            if let Err(e) = self.layout.check_detile(len, mip, slice, linear, pitch, depth_pitch) {
+                tracing::warn!(?e, mip, slice, "texture not detiled");
+                return false;
+            }
+        }
+        // SAFETY: the mapped staging allocation holds `bytes` bytes from
+        // `data`, of which the first `read` are for the memory (the plan's
+        // tables start after them); refreshes are serialized by `last`.
+        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), self.data, len) };
+        self.gpu_held.store(held, std::sync::atomic::Ordering::Relaxed);
         true
     }
 }
@@ -1965,7 +2041,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 }
 
 /// The staging state of a title texture, made on first use.
-fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32, card: bool) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
@@ -2019,6 +2095,28 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
+    // Detiled by the card (`crate::detile`): the buffer holds the
+    // texture's memory and the tables, not the linear rows.
+    // Not for uploads ahead (`card` false): a copy queue runs no shaders.
+    let mut gpu = if card && crate::detile::usable() {
+        let per = mips - first;
+        let subs: Vec<crate::detile::Sub> = footprints
+            .iter()
+            .zip(&rows)
+            .enumerate()
+            .map(|(i, (f, &r))| crate::detile::Sub {
+                mip: first + i as u32 % per,
+                slice: i as u32 / per,
+                offset: f.Offset,
+                pitch: f.Footprint.RowPitch,
+                rows: r,
+            })
+            .collect();
+        crate::detile::plan(&layout, read as u64, total, &subs)
+    } else {
+        None
+    };
+    let total = gpu.as_ref().map_or(total, |plan| plan.bytes.max(total));
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
@@ -2049,7 +2147,19 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (None, buffer, 0, data)
         }
     };
-    tracing::debug!(?desc, total, "texture contents uploaded from title memory");
+    if let Some(plan) = gpu.as_mut() {
+        let tables = std::mem::take(&mut plan.tables);
+        // SAFETY: the mapped allocation holds `total` bytes from `data`, and
+        // `plan.bytes <= total` ends after the tables.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                tables.as_ptr().cast::<u8>(),
+                data.add(plan.tables_at as usize),
+                tables.len() * 4,
+            );
+        }
+    }
+    tracing::debug!(?desc, total, gpu = gpu.is_some(), "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
@@ -2079,6 +2189,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
+        gpu,
+        gpu_held: std::sync::atomic::AtomicU32::new(u32::MAX),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
