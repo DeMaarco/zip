@@ -542,6 +542,24 @@ impl Host {
         pso.map_err(err)
     }
 
+    /// A graphics pipeline around a translated geometry shader: a vertex
+    /// shader of ours that feeds its inputs ([`stub_vs`]), then `gs`, then
+    /// `ps` (user data of the three stages: root parameters 0, 1, 2).
+    pub fn geometry_pipeline(
+        &self,
+        gs: &HostShader,
+        ps: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let vs = stub_vs(gs)?;
+        let root = self.root_signature_for(&[
+            (&vs, D3D12_SHADER_VISIBILITY_VERTEX),
+            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY),
+            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
+        ])?;
+        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
+        Ok((root, pso))
+    }
+
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh
     /// stage is root parameter 0, the pixel stage's 1).
     pub fn mesh_pipeline(

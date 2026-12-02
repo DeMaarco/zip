@@ -28,6 +28,9 @@ pub(super) mod intersect;
 /// Mesh programs past 32 KiB of outputs at 128 vertices as four host groups.
 #[path = "mesh_split.rs"]
 pub(super) mod mesh_split;
+/// Geometry programs (`ZIP_GEOMETRY_SHADERS=1`), a child module likewise.
+#[path = "gs.rs"]
+mod gs;
 
 type Why = &'static str;
 
@@ -305,6 +308,8 @@ fn half_shift(width: u32) -> u32 {
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
+    /// A geometry program's vertices (`gs.rs`).
+    gs: Option<gs::GsLower>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
@@ -2221,9 +2226,11 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let gs = gs::GsLower::new(&mut s, x);
         Lower {
             s,
             x,
+            gs,
             bad,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
@@ -2316,7 +2323,7 @@ impl<'a> Lower<'a> {
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
-                HwStage::Ps | HwStage::Vs => MaskData::Host,
+                HwStage::Ps | HwStage::Vs | HwStage::Gs => MaskData::Host,
                 _ => MaskData::None,
             },
             mask_ok: false,
@@ -3163,6 +3170,8 @@ impl<'a> Lower<'a> {
                 };
             }
             Input::Barycentric { kind, index } => return self.barycentric(kind, index),
+            Input::PrimitiveId if self.gs.is_some() => return self.gs_system_value(input),
+            Input::GsInstance | Input::GsVertexOffsets(_) => return self.gs_system_value(input),
             Input::PrimitiveId => return Val::Missing("the primitive id"),
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
@@ -5742,6 +5751,9 @@ impl<'a> Lower<'a> {
         if *gds {
             return Err("GDS");
         }
+        if self.gs.is_some() {
+            return self.gs_ds(inst, b, i);
+        }
         let name = inst.name();
         // (a shuffle reads other lanes: it is not memory)
         let guard = if name == "ds_swizzle_b32" || name.contains("permute") {
@@ -6287,6 +6299,11 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
+            }
+            // A geometry program's emit and cut: a failure is a refusal at
+            // once (the message has no result to go missing).
+            Fields::Sopp { imm } if name == "s_sendmsg" && self.gs.is_some() => {
+                return self.gs_message(*imm, b, i).map_err(|why| unsupported(offset, why));
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),

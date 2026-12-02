@@ -452,6 +452,18 @@ pub(super) fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<Ho
     None
 }
 
+/// A geometry stage, translated only with `ZIP_GEOMETRY_SHADERS=1`
+/// (`zip_shader::emit::geometry_shaders`): off, a pipeline with one gets no
+/// host pipeline, as before.
+fn geometry_stage(s: &Shader) -> bool {
+    geometry_stage_with(s.stage, zip_shader::emit::geometry_shaders())
+}
+
+/// [`geometry_stage`] with the switch as `on`.
+fn geometry_stage_with(stage: &str, on: bool) -> bool {
+    stage == "geometry" && on
+}
+
 /// Checks at pipeline-creation time whether `shaders` + `g` can never produce
 /// a host pipeline (unsupported stages, missing vertex/mesh shader, or plain
 /// graphics description without graphics state), so we can populate the
@@ -463,7 +475,7 @@ pub(super) fn static_refusal(shaders: &[Arc<Shader>], g: Option<&GraphicsState>)
     }
     if shaders
         .iter()
-        .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
+        .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh") && !geometry_stage(s))
     {
         return Some("only vertex, mesh, pixel and compute stages are translated");
     }
@@ -491,7 +503,7 @@ impl HostPipeline {
         if compute.is_none()
             && shaders
                 .iter()
-                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
+                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh") && !geometry_stage(s))
         {
             return refuse(
                 "only vertex, mesh, pixel and compute stages are translated",
@@ -499,6 +511,14 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        // The title's geometry stage (the GS half of the console's merged
+        // ES+GS stage, translated as a geometry shader): between the vertex
+        // shader (the container's hardware-VS program, which computes what
+        // its ES program hands the GS) and the pixel shader.
+        let geometry = find("geometry");
+        if mesh.is_some() && geometry.is_some() {
+            return refuse("a mesh pipeline with a geometry stage", shaders);
+        }
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
@@ -509,6 +529,7 @@ impl HostPipeline {
             };
             let mut stages = vec![first];
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
+            stages.extend(geometry.map(|gs| (gs, D3D12_SHADER_VISIBILITY_GEOMETRY)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
@@ -802,12 +823,29 @@ impl HostPipeline {
             });
         }
 
+        // The stages by visibility: the vertex shader is the first, a pixel
+        // and a geometry shader may follow.
+        let code_of = |visibility: D3D12_SHADER_VISIBILITY| {
+            stages
+                .iter()
+                .find(|(_, v)| *v == visibility)
+                .and_then(|(s, _)| s.translated())
+                .map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                    BytecodeLength: t.host.dxil.len(),
+                })
+        };
+        let title_gs = geometry
+            .and_then(|gs| gs.translated())
+            .map(|t| &t.host.dxil[..]);
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if g.topology.0 == RECTANGLES && title_gs.is_some() {
+            tracing::warn!(?shaders, "rectangles drawn through the title's geometry stage: no rectangle stage of ours");
+        } else if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
             let vs = &stages[0].0.translated()?.host.dxil;
             match zip_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
@@ -819,13 +857,15 @@ impl HostPipeline {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
+            PS: code_of(D3D12_SHADER_VISIBILITY_PIXEL),
+            GS: match (title_gs, rect_gs.as_ref()) {
+                (Some(_), _) => code_of(D3D12_SHADER_VISIBILITY_GEOMETRY),
+                (None, Some(gs)) => D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
-                }
-            }),
+                },
+                (None, None) => D3D12_SHADER_BYTECODE::default(),
+            },
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
@@ -847,19 +887,26 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own in the
+        // A pipeline with a geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::library::name(
-                "graphics rectangles",
+        let ps_code = code_bytes(&code_of(D3D12_SHADER_VISIBILITY_PIXEL));
+        let name = |gs: Option<&Vec<u8>>| match (title_gs, gs) {
+            (Some(gs), _) => super::library::name(
+                "graphics geometry",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[&code_bytes(&code(0)), &ps_code, gs],
                 &state,
             ),
-            None => super::library::name(
+            (None, Some(gs)) => super::library::name(
+                "graphics rectangles",
+                &root_blob,
+                &[&code_bytes(&code(0)), &ps_code, &gs[..]],
+                &state,
+            ),
+            (None, None) => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&code(0)), &ps_code],
                 &state,
             ),
         };
@@ -1721,5 +1768,16 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    /// A geometry stage passes the stage check only with
+    /// `ZIP_GEOMETRY_SHADERS=1`; the other stages do not depend on it.
+    #[test]
+    fn geometry_stages_only_with_the_switch() {
+        assert!(!geometry_stage_with("geometry", false));
+        assert!(geometry_stage_with("geometry", true));
+        for stage in ["vertex", "pixel", "mesh", "hull", "domain", "compute"] {
+            assert!(!geometry_stage_with(stage, true), "{stage}");
+        }
     }
 }

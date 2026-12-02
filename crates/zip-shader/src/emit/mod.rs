@@ -1,5 +1,6 @@
-//! DXIL emission (decision 0003, step 3): a console vertex, pixel, compute
-//! or mesh shader as a PC DXIL container (SM 6.6) that host D3D12 accepts.
+//! DXIL emission (decision 0003, step 3): a console vertex, pixel, compute,
+//! mesh or geometry shader as a PC DXIL container (SM 6.6) that host D3D12
+//! accepts (geometry only with `ZIP_GEOMETRY_SHADERS=1`).
 //! Compute shaders keep the console's thread-group size; one that depends
 //! on the lane layout (cross-lane operations) declares the console's wave
 //! size (`WaveSize`), so the host device must support it.
@@ -73,6 +74,18 @@
 //!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
 //!   console never exports them).
+//! * **Geometry programs** ([`HwStage::Gs`], `gs_6_6`; only with
+//!   `ZIP_GEOMETRY_SHADERS=1`, [`geometry_shaders`]; ported from ReVIctory
+//!   d9c46a8, GPL-3.0-or-later): the GS half of the console's merged ES+GS
+//!   stage (the title's 195 `GS_VoxelizeGeneric` programs). Triangles in, a
+//!   triangle strip out on stream 0, the console's maximum vertex count and
+//!   signatures. Its LDS reads of input vertices are input loads
+//!   (`io::Geometry`), its LDS writes of output vertices fill an array of its
+//!   own, and each `s_sendmsg` GS emit stores the next vertex of it as the
+//!   outputs (`gs.rs`). The pipeline's vertex shader is the vertex
+//!   container's hardware-VS program, which computes the outputs its ES
+//!   program writes to LDS for the GS; user data and descriptors as above
+//!   (root constants visible to the geometry stage).
 //! * **Rectangle lists** ([`rect_list_gs`], `gs_6_6`): the console draws a
 //!   rectangle from three vertices; the host has no such topology. A
 //!   pipeline the title makes for rectangles (topology type 19) gets a
@@ -90,6 +103,8 @@ mod diff_tests;
 mod intersect_tests;
 #[cfg(all(test, windows))]
 mod isa_tests;
+#[cfg(test)]
+mod gs_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
@@ -229,6 +244,19 @@ pub fn builder_bounds() -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("ZIP_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether geometry programs ([`HwStage::Gs`]) are translated:
+/// `ZIP_GEOMETRY_SHADERS=1`; off by default, as before (a container whose
+/// only program is one is refused, and `zip-gpu` gives a pipeline with a
+/// geometry stage no host pipeline, so its draws are dropped). On, the
+/// title's `GS_VoxelizeGeneric` programs translate as geometry shaders
+/// (ReVIctory d9c46a8).
+///
+/// Part of the translation: the shader cache keys on it (`zip-gpu`'s does).
+pub fn geometry_shaders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZIP_GEOMETRY_SHADERS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -392,7 +420,7 @@ pub struct UserData {
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
-/// shader container.
+/// shader container (or its geometry program, with [`geometry_shaders`]).
 ///
 /// A program refused because the first half of an interpolation is read as
 /// data is translated once more with first halves evaluated as the pair
@@ -506,6 +534,14 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
         && water_tile_slots::rewrite(native)
 }
 
+/// Whether [`translate`] takes a container's program of `stage`: a vertex,
+/// pixel, compute or mesh program, or with `geometry`
+/// ([`geometry_shaders`]) a geometry program.
+fn translated_stage(stage: HwStage, geometry: bool) -> bool {
+    matches!(stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+        || stage == HwStage::Gs && geometry
+}
+
 fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -514,12 +550,7 @@ fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     let mut native = crate::native_programs(dxil.data)?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
+        .find(|p| translated_stage(p.stage, geometry_shaders()))
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
@@ -959,10 +990,23 @@ fn emit_program_pruned(
         };
     }
     // (DexNom/Zip 5f4c3df4.)
-    if native.stage == HwStage::Vs
+    if matches!(native.stage, HwStage::Vs | HwStage::Gs)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
         vertex_output_interpolation(psv.data, &mut outputs)?;
+    }
+    if native.stage == HwStage::Gs {
+        geometry_state(c, native)?;
+        // A geometry shader's inputs carry the modes the vertex shader
+        // declares its outputs with (`rect.rs`).
+        for e in &mut inputs {
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4,
+                (0 | 6 | 7, 9) => 2,
+                (0, _) => 1,
+                _ => 0,
+            };
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1036,6 +1080,47 @@ fn emit_program_pruned(
     Ok((shader, wave_size))
 }
 
+/// Refuses a geometry program whose pipeline state the host stage cannot
+/// declare as the console has it: the container's `PSV0` (geometry info:
+/// input primitive, output topology, stream mask; then the maximum vertex
+/// count) must say triangles in, triangle strips out on stream 0, and the
+/// stage data ([`crate::native::GsIo`]) the same maximum, with one
+/// invocation's output that many vertices.
+fn geometry_state(c: &Container, native: &NativeProgram) -> Result<(), ShaderError> {
+    use crate::dxbc::u32_at;
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    let crate::native::StageIo::Gs(gs) = &native.io else {
+        return Err(unsupported("a geometry program without its stage data"));
+    };
+    let psv = c
+        .part(FourCC::PSV0)
+        .map(|p| p.data)
+        .ok_or(unsupported("a geometry program without PSV0"))?;
+    // Size, then PSVRuntimeInfo0 (24 bytes) and Info1 (stage at 24, the
+    // maximum vertex count a u16 at 26).
+    let info = u32_at(psv, 0)? as usize;
+    let at = |k: usize| u32_at(psv, 4 + k);
+    if info < 28 || psv.len() < 4 + 28 {
+        return Err(unsupported("a geometry program without its PSV0 geometry info"));
+    }
+    let (input, topology, streams) = (at(0)?, at(4)?, at(8)?);
+    let stage = psv[4 + 24];
+    let max = u32::from(u16::from_le_bytes([psv[4 + 26], psv[4 + 27]]));
+    if stage != 2 {
+        return Err(unsupported("a geometry program whose PSV0 is not a geometry stage's"));
+    }
+    if input != 3 {
+        return Err(unsupported("a geometry program of other primitives than triangles"));
+    }
+    if topology != 5 || streams != 1 {
+        return Err(unsupported("a geometry program that emits other than triangle strips on stream 0"));
+    }
+    if max == 0 || max != gs.max_vertices || gs.vertex_dwords == 0 || gs.primitive_dwords != max * gs.vertex_dwords {
+        return Err(unsupported("geometry stage data that disagrees with PSV0"));
+    }
+    Ok(())
+}
+
 /// The title's vertex output interpolation lives in PSV0. A float packed
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
@@ -1056,8 +1141,8 @@ fn vertex_output_interpolation(
     let info_size = size(&mut data)?;
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
-    // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    // these stage and signature count fields (stage 1 vertex, 2 geometry).
+    if info.len() < 36 || !matches!(info[24], 1 | 2) || info[29] == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;
