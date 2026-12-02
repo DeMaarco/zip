@@ -617,6 +617,62 @@ struct Launcher {
     builds: Vec<PathBuf>,
     status: String,
     config_output: String,
+    /// "Borrar caché" asked: the cache's bytes and files, for the
+    /// confirmation.
+    confirm_clear: Option<(u64, u64)>,
+    /// The cache being cleared: what to say when done.
+    clearing: Option<std::sync::mpsc::Receiver<String>>,
+}
+
+/// Bytes and files under `dir`; links are not followed, and what cannot be
+/// read is left out.
+fn folder_size(dir: &Path) -> (u64, u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut total = (0, 0);
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            let (bytes, files) = folder_size(&entry.path());
+            total = (total.0 + bytes, total.1 + files);
+        } else if let Ok(meta) = entry.metadata() {
+            total = (total.0 + meta.len(), total.1 + 1);
+        }
+    }
+    total
+}
+
+/// Removes what is inside `dir`, keeping `dir`; how many entries could not
+/// be removed, and the first error. A link is removed, not what it points
+/// at.
+fn empty_folder(dir: &Path) -> (usize, Option<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, None);
+    };
+    let (mut failed, mut first) = (0, None);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let removed = match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path)),
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path),
+        };
+        if let Err(e) = removed {
+            failed += 1;
+            first.get_or_insert_with(|| format!("{}: {e}", path.display()));
+        }
+    }
+    (failed, first)
+}
+
+/// A size for people: GB with one decimal from 1 GiB, MB below.
+fn size_text(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mib = bytes as f64 / MIB;
+    if mib >= 1024.0 { format!("{:.1} GB", mib / 1024.0) } else { format!("{mib:.0} MB") }
 }
 
 impl Launcher {
@@ -630,6 +686,8 @@ impl Launcher {
             builds,
             status: problem.unwrap_or_default(),
             config_output: String::new(),
+            confirm_clear: None,
+            clearing: None,
             root,
         }
     }
@@ -660,6 +718,9 @@ impl Launcher {
     fn problems(&self) -> Vec<String> {
         let s = &self.settings;
         let mut problems = Vec::new();
+        if self.clearing.is_some() {
+            problems.push("Borrando la caché: espera a que termine.".into());
+        }
         if self.zip_exe().is_none() {
             problems.push("No se encuentra zip.exe: compílalo con `cargo xtask build`.".into());
         }
@@ -1314,7 +1375,7 @@ impl Launcher {
     /// The secondary buttons of the action bar, in reading order (or the
     /// other way round for a right-to-left layout).
     fn tools(&mut self, ui: &mut egui::Ui, right_to_left: bool) {
-        let mut order = [0, 1, 2];
+        let mut order = [0, 1, 2, 3];
         if right_to_left {
             order.reverse();
         }
@@ -1334,7 +1395,7 @@ impl Launcher {
                         self.open_folder("logs");
                     }
                 }
-                _ => {
+                2 => {
                     if ui
                         .button("Carpeta cache")
                         .on_hover_text("Shaders traducidos, pipelines e imagen preparada del juego")
@@ -1343,7 +1404,103 @@ impl Launcher {
                         self.open_folder("cache");
                     }
                 }
+                _ => {
+                    if ui
+                        .add_enabled(self.clearing.is_none(), egui::Button::new("Borrar caché"))
+                        .on_hover_text(
+                            "Borra los shaders traducidos, los pipelines y la imagen preparada del juego; \
+                             zip los vuelve a crear. Pide confirmación.",
+                        )
+                        .clicked()
+                    {
+                        self.ask_to_clear_cache();
+                    }
+                }
             }
+        }
+    }
+
+    /// The cache `zip` uses by default: the project's `cache` folder
+    /// (`zip_core::policy::project_cache_dir`), only derived data.
+    fn cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
+    /// Asks before clearing the cache, saying how much it holds.
+    fn ask_to_clear_cache(&mut self) {
+        let (bytes, files) = folder_size(&self.cache_dir());
+        if files == 0 {
+            self.status = "La caché ya está vacía.".to_owned();
+        } else {
+            self.confirm_clear = Some((bytes, files));
+        }
+    }
+
+    /// Empties the cache on a thread of its own (gigabytes of small files
+    /// take a while); `update` reads how it went.
+    fn clear_cache(&mut self, ctx: &egui::Context) {
+        let dir = self.cache_dir();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let (bytes, _) = folder_size(&dir);
+            let message = match empty_folder(&dir) {
+                (0, _) => format!("Caché borrada: {} liberados.", size_text(bytes)),
+                (failed, error) => format!(
+                    "Caché borrada en parte: {failed} elementos no se pudieron borrar \
+                     (¿está zip abierto?): {}",
+                    error.unwrap_or_default()
+                ),
+            };
+            let _ = tx.send(message);
+            ctx.request_repaint();
+        });
+        self.clearing = Some(rx);
+        self.status = "Borrando la caché…".to_owned();
+    }
+
+    /// The confirmation, while asked for.
+    fn clear_cache_dialog(&mut self, ctx: &egui::Context) {
+        let Some((bytes, files)) = self.confirm_clear else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::new("clear_cache"))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::LINE))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(egui::RichText::new("¿Borrar la caché?").size(15.0).strong().color(theme::TEXT));
+                ui.add_space(6.0);
+                ui.label(format!(
+                    "Se borrarán {} en {files} archivos: shaders traducidos, pipelines e imagen \
+                     preparada del juego.",
+                    size_text(bytes)
+                ));
+                ui.label(
+                    "La próxima partida tardará más en arrancar y dará tirones hasta que zip los vuelva \
+                     a crear («Precargar shaders» lo adelanta). Las partidas guardadas no se tocan.",
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let clear = ui
+                        .add(egui::Button::new(egui::RichText::new("Borrar").color(theme::BG)).fill(theme::BAD))
+                        .clicked();
+                    let cancel = ui.button("Cancelar").clicked();
+                    (clear, cancel)
+                })
+                .inner
+            });
+        let (clear, cancel) = modal.inner;
+        if clear {
+            self.confirm_clear = None;
+            self.clear_cache(ctx);
+        } else if cancel || modal.should_close() {
+            self.confirm_clear = None;
         }
     }
 
@@ -1386,6 +1543,13 @@ impl Launcher {
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(done) = &self.clearing
+            && let Ok(message) = done.try_recv()
+        {
+            self.status = message;
+            self.clearing = None;
+        }
+        self.clear_cache_dialog(ctx);
         let problems = self.problems();
         let warnings = self.warnings();
 
@@ -1408,7 +1572,7 @@ impl eframe::App for Launcher {
                     ui.add_space(6.0);
                 }
 
-                let narrow = ui.available_width() < 660.0;
+                let narrow = ui.available_width() < 760.0;
                 ui.horizontal(|ui| {
                     let start = ui
                         .add_enabled(
@@ -1635,6 +1799,8 @@ mod tests {
             builds: Vec::new(),
             status: String::new(),
             config_output: String::new(),
+            confirm_clear: None,
+            clearing: None,
         }
     }
 
@@ -2133,6 +2299,26 @@ mod tests {
     fn the_new_options_change_nothing_by_default() {
         let l = launcher(Settings { run_log: false, ..Settings::default() });
         assert_eq!(l.run_env(), [("ZIP_LOG", "info".to_owned()), ("ZIP_PANEL", "1".to_owned())]);
+    }
+
+    #[test]
+    fn clearing_the_cache_empties_its_folder_and_keeps_it() {
+        let cache = std::env::temp_dir().join(format!("zip-launcher-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(cache.join("shaders").join("deep")).unwrap();
+        std::fs::write(cache.join("shaders").join("deep").join("a.bin"), [0u8; 1000]).unwrap();
+        std::fs::write(cache.join("images.bin"), [0u8; 24]).unwrap();
+        assert_eq!(folder_size(&cache), (1024, 2));
+        assert_eq!(empty_folder(&cache), (0, None));
+        assert!(cache.is_dir(), "the folder itself stays");
+        assert_eq!(folder_size(&cache), (0, 0));
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        std::fs::remove_dir_all(&cache).unwrap();
+        // A folder that is not there: nothing to do, nothing failed.
+        assert_eq!(folder_size(&cache), (0, 0));
+        assert_eq!(empty_folder(&cache), (0, None));
+        assert_eq!(size_text(5 * 1024 * 1024), "5 MB");
+        assert_eq!(size_text(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
     }
 
     #[test]
