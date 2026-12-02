@@ -5954,22 +5954,111 @@ struct Entry {
 /// written when a buffer comes, goes or gets its copy: readers share it.
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// The map to change. Whoever changes what an ask in `[start, end)` finds
+/// calls [`changed`] for that range under it, before the change.
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    let map = crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_BUFFERS_W, &BUFFERS);
-    // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
-    map
+    crate::phase2_prof::write_rw(crate::phase2_prof::lock::L_BUFFERS_W, &BUFFERS)
 }
 
-/// How often [`BUFFERS`] was taken to be changed.
-static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+/// Counts of changes to [`BUFFERS`]: what a thread remembers of an ask
+/// ([`FOUND`]) holds while the counts it was answered at stay the same.
+///
+/// By 16 MiB of title memory (`ZIP_FOUND_SCOPED`, on; `0`: one count for
+/// all, as before). With one count, every buffer the title made or let go
+/// and every copy made anywhere made every translating thread look up every
+/// buffer anew (ReVIctory: the lookups were a sixth of those threads' time
+/// in a profile while driving).
+struct Changes {
+    /// Changes too wide to count by scope, and all of them with the switch
+    /// off.
+    all: AtomicU64,
+    /// Changes counted by scope, for the stamps taken with the switch off
+    /// (in diagnostics `ZIP_AB` turns it while the title runs).
+    scoped: AtomicU64,
+    /// By scope: 16 MiB of title memory, 4096 of them over again (a scope
+    /// sharing its count with another 64 GiB away only looks up anew more).
+    by_scope: [AtomicU64; SCOPE_COUNT],
+}
+
+const SCOPE_COUNT: usize = 4096;
+const SCOPE_SHIFT: u32 = 24;
+
+/// The counts an ask was answered at: `(all << 1 | 1, the sum of its
+/// scopes' counts)` with the switch on, `(all << 1, scoped)` with it off.
+/// Counts only grow, so a change in any of the ask's scopes grows the sum;
+/// the low bit keeps stamps of one way from matching those of the other.
+type Stamp = (u64, u64);
+
+impl Changes {
+    const fn new() -> Changes {
+        Changes {
+            all: AtomicU64::new(1),
+            scoped: AtomicU64::new(0),
+            by_scope: [const { AtomicU64::new(0) }; SCOPE_COUNT],
+        }
+    }
+
+    /// The scopes `[start, end)` lies in, if not too many.
+    fn scopes(start: u64, end: u64) -> Option<std::ops::RangeInclusive<u64>> {
+        let (first, last) = (start >> SCOPE_SHIFT, end.saturating_sub(1).max(start) >> SCOPE_SHIFT);
+        (last - first < 256).then_some(first..=last)
+    }
+
+    /// What an ask in `[start, end)` finds may change (under the map's write
+    /// lock, before the change).
+    fn changed(&self, start: u64, end: u64, scoped: bool) {
+        match Self::scopes(start, end).filter(|_| scoped) {
+            Some(range) => {
+                for s in range {
+                    self.by_scope[s as usize % SCOPE_COUNT].fetch_add(1, Ordering::SeqCst);
+                }
+                self.scoped.fetch_add(1, Ordering::SeqCst);
+            }
+            None => {
+                self.all.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The counts an ask of `[address, address + len)` is answered at.
+    /// `None`: it spans too many scopes to be remembered.
+    fn stamp(&self, address: u64, len: u64, scoped: bool) -> Option<Stamp> {
+        let all = self.all.load(Ordering::SeqCst) << 1;
+        if !scoped {
+            return Some((all, self.scoped.load(Ordering::SeqCst)));
+        }
+        let range = Self::scopes(address, address.saturating_add(len.max(1)))?;
+        if range.end() - range.start() >= 16 {
+            return None;
+        }
+        let sum = range.fold(0u64, |sum, s| sum.wrapping_add(self.by_scope[s as usize % SCOPE_COUNT].load(Ordering::SeqCst)));
+        Some((all | 1, sum))
+    }
+}
+
+static CHANGES: Changes = Changes::new();
+
+/// Whether [`CHANGES`] are counted by scope (`ZIP_FOUND_SCOPED=0`: not).
+fn found_scoped() -> bool {
+    crate::toggled!("ZIP_FOUND_SCOPED")
+}
+
+/// What an ask in `[start, end)` finds may change: called under the map's
+/// write lock, before the change.
+fn changed(start: u64, end: u64) {
+    CHANGES.changed(start, end, found_scoped());
+}
+
+/// The counts an ask is answered at now ([`Changes::stamp`]).
+fn stamp(address: u64, len: u64) -> Option<Stamp> {
+    CHANGES.stamp(address, len, found_scoped())
+}
 
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 
-/// An ask (address, bytes), the count of changes it was answered at, and the
-/// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+/// An ask (address, bytes), the counts it was answered at, and the answer.
+type Found = (u64, u64, Stamp, std::sync::Weak<Shadow>);
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
@@ -5991,7 +6080,7 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = stamp(address, len)?;
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
@@ -6000,18 +6089,139 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Whoever takes the map to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    (stamp(address, len) == Some(changed)).then_some(shadow)
 }
 
-/// Remembers an answer given while `changed` was the count.
-fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+/// Remembers an answer given at the counts `changed` (`None`: an ask too
+/// wide to remember).
+fn remember(address: u64, len: u64, changed: Option<Stamp>, shadow: &Arc<Shadow>) {
+    let Some(changed) = changed else {
+        return;
+    };
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_MOST, || (0, 0, (0, 0), std::sync::Weak::new()));
         }
         f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
     });
+}
+
+#[cfg(test)]
+mod found_tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+    /// Scope `n`'s start.
+    const fn scope(n: u64) -> u64 {
+        n << SCOPE_SHIFT
+    }
+
+    fn fresh() -> Box<Changes> {
+        Box::new(Changes::new())
+    }
+
+    #[test]
+    fn a_change_voids_the_asks_of_its_scope_and_no_other() {
+        let c = fresh();
+        let here = (scope(10) + 5 * MIB, 4096);
+        let next = (scope(11) + MIB, 256);
+        let far = (scope(10 + SCOPE_COUNT as u64 / 2), 256);
+        let before = [here, next, far].map(|(a, n)| c.stamp(a, n, true).unwrap());
+        c.changed(scope(10), scope(10) + 64 * 1024, true);
+        let after = [here, next, far].map(|(a, n)| c.stamp(a, n, true).unwrap());
+        assert_ne!(before[0], after[0], "an ask in the changed scope is looked up anew");
+        assert_eq!(before[1], after[1], "the next scope's asks hold");
+        assert_eq!(before[2], after[2], "a far scope's asks hold");
+        // An ask across both scopes sees either's change.
+        let across = c.stamp(scope(11) - 128, 256, true).unwrap();
+        c.changed(scope(11) + 3 * MIB, scope(11) + 4 * MIB, true);
+        assert_ne!(across, c.stamp(scope(11) - 128, 256, true).unwrap());
+    }
+
+    #[test]
+    fn a_buffer_over_several_scopes_voids_them_all() {
+        let c = fresh();
+        let mut map = BTreeMap::new();
+        let (start, len) = (scope(20) + 15 * MIB, 2 * MIB + 16 * MIB);
+        let asks = [(start, 64), (scope(21) + 8 * MIB, 64), (start + len - 64, 64)];
+        assert_eq!((start + len - 64) >> SCOPE_SHIFT, 22, "it ends in a third scope");
+        let outside = [(scope(19) + 15 * MIB, 64), (scope(23), 64)];
+        let at = |c: &Changes, asks: &[(u64, u64)]| asks.iter().map(|&(a, n)| c.stamp(a, n, true).unwrap()).collect::<Vec<_>>();
+        let (before, held) = (at(&c, &asks), at(&c, &outside));
+        insert(&mut map, &c, true, 7, start, len);
+        let after = at(&c, &asks);
+        assert!(before.iter().zip(&after).all(|(b, a)| b != a), "every scope it lies in counted");
+        assert_eq!(held, at(&c, &outside), "the scopes beside it hold");
+        // Unregistered: the same scopes again, and only they.
+        remove(&mut map, &c, true, 7, start);
+        assert!(map.is_empty());
+        assert!(after.iter().zip(&at(&c, &asks)).all(|(b, a)| b != a));
+        assert_eq!(held, at(&c, &outside));
+        // A buffer that is not there: nothing changes.
+        let now = at(&c, &asks);
+        remove(&mut map, &c, true, 7, start);
+        assert_eq!(now, at(&c, &asks));
+    }
+
+    #[test]
+    fn registered_again_shorter_the_old_tail_is_looked_up_anew() {
+        let c = fresh();
+        let mut map = BTreeMap::new();
+        insert(&mut map, &c, true, 3, scope(30), 40 * MIB);
+        let tail = (scope(32) + MIB, 64);
+        let before = c.stamp(tail.0, tail.1, true).unwrap();
+        insert(&mut map, &c, true, 3, scope(30), MIB);
+        assert_eq!(map[&(scope(30), 3)].end, scope(30) + MIB);
+        assert_ne!(before, c.stamp(tail.0, tail.1, true).unwrap(), "asks the old length answered");
+    }
+
+    #[test]
+    fn too_wide_changes_void_everything_and_too_wide_asks_are_not_kept() {
+        let c = fresh();
+        let ask = c.stamp(scope(1000), 64, true).unwrap();
+        c.changed(scope(5), scope(5 + 256), true);
+        assert_eq!(ask, c.stamp(scope(1000), 64, true).unwrap(), "256 scopes are counted by scope");
+        c.changed(scope(5), scope(5 + 257), true);
+        assert_ne!(ask, c.stamp(scope(1000), 64, true).unwrap());
+        assert_eq!(c.stamp(scope(40), (16 << SCOPE_SHIFT) + 1, true), None);
+        assert!(c.stamp(scope(40), 16 << SCOPE_SHIFT, true).is_some());
+    }
+
+    #[test]
+    fn with_the_switch_off_any_change_voids_every_ask() {
+        let c = fresh();
+        let ask = c.stamp(scope(50), 64, false).unwrap();
+        c.changed(scope(900), scope(900) + 64, false);
+        assert_ne!(ask, c.stamp(scope(50), 64, false).unwrap());
+        // Wide asks are kept, as before.
+        assert!(c.stamp(scope(40), 1 << 40, false).is_some());
+    }
+
+    #[test]
+    fn asks_kept_one_way_are_not_answered_the_other() {
+        let c = fresh();
+        let (off, on) = (c.stamp(scope(60), 64, false).unwrap(), c.stamp(scope(60), 64, true).unwrap());
+        assert_ne!(off, on);
+        // Off, on and a change counted by scope far away, off again: what
+        // was kept before is not answered, the change being unseen by scope.
+        c.changed(scope(70), scope(70) + 64, true);
+        assert_ne!(off, c.stamp(scope(60), 64, false).unwrap());
+        // On, off and a change, on again: the change is seen too.
+        let on = c.stamp(scope(60), 64, true).unwrap();
+        c.changed(scope(70), scope(70) + 64, false);
+        assert_ne!(on, c.stamp(scope(60), 64, true).unwrap());
+    }
+
+    #[test]
+    fn a_kept_answer_goes_with_a_change_over_it() {
+        // Title memory nothing else names (outside any user address space).
+        let (address, len) = (0x7ead_0000_0000_0000u64 + scope(3), 512);
+        let shadow = Shadow::unbacked(address, std::ptr::null_mut(), 1 << 16, false);
+        remember(address, len, stamp(address, len), &shadow);
+        changed(address - 4096, address + 4096);
+        assert!(found(address, len).is_none());
+    }
 }
 
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
@@ -6020,25 +6230,37 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    insert(&mut buffers(), &CHANGES, found_scoped(), resource, start, len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    remove(&mut buffers(), &CHANGES, found_scoped(), resource, start);
+}
+
+/// [`register`] in `map`, counted in `changes`.
+fn insert(map: &mut BTreeMap<(u64, usize), Entry>, changes: &Changes, scoped: bool, resource: usize, start: u64, len: u64) {
+    let end = start + len;
+    // Registered again under the same key: what asks found of the one it
+    // replaces changes too.
+    let was = map.get(&(start, resource)).map_or(end, |e| e.end.max(end));
+    changes.changed(start, was, scoped);
+    map.insert((start, resource), Entry { end, shadow: None });
+}
+
+/// [`unregister`] in `map`, counted in `changes`.
+fn remove(map: &mut BTreeMap<(u64, usize), Entry>, changes: &Changes, scoped: bool, resource: usize, start: u64) {
+    if let Some(end) = map.get(&(start, resource)).map(|e| e.end) {
+        changes.changed(start, end, scoped);
+        map.remove(&(start, resource));
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    buffers_read()
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -6065,8 +6287,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                changed(key.0, entry.end);
                 gone.extend(entry.shadow.take());
             }
         }
@@ -6139,7 +6362,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, stamp(address, len), shadow);
                 }
                 return Some(shadow.clone());
             }
@@ -6171,6 +6394,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(existing)
         }
         Some(entry) if entry.end == entry_end => {
+            changed(key.0, entry_end);
             // (Registered before any thread can find it, as before.)
             if made.card.is_some() {
                 register_carded(&made);
@@ -6203,6 +6427,7 @@ fn lookup_locked(address: u64, end: u64, len: u64, any: bool) -> Option<Arc<Shad
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
+        changed(key.0, entry.end);
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -7024,7 +7249,7 @@ mod window_tests {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    let mut all: Vec<(u64, u64, u64)> = buffers_read()
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
