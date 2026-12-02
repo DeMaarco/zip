@@ -66,6 +66,40 @@ pub fn stale_shaders() -> (u64, u64, u64) {
     }
 }
 
+/// What tells this host's set of translations from another (the
+/// translator's version and settings, what the card can do), as text: `zip
+/// shaders` notes it and `zip cache-check` compares with it. `None` without
+/// a host.
+pub fn shader_translation_id() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(zip_gpu::shader_cache::translation_id())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Whether the bytes of a file of the shader cache are something a run
+/// reads (`Some`: and whether this build of the translator made it), or
+/// would be removed and translated again in the middle of play (`None`).
+pub fn shader_cache_entry(bytes: &[u8]) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use zip_gpu::shader_cache::Entry;
+        match zip_gpu::shader_cache::entry(bytes) {
+            Entry::Shader { this_build } | Entry::Failure { this_build } => Some(this_build),
+            Entry::Unreadable => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
 /// The fork's offline warm-up (`zip translate --warm`), by
 /// [`precompile`]: whether it was translated now.
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {

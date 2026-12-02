@@ -623,6 +623,100 @@ struct Launcher {
     confirm_clear: Option<(u64, u64)>,
     /// The cache being cleared: what to say when done.
     clearing: Option<std::sync::mpsc::Receiver<String>>,
+    /// What `zip cache-check` said of the cache: a run starts only with
+    /// every shader of the game in it.
+    cache: CacheState,
+    /// The `zip.exe` and the game's folder `cache` was asked for: another
+    /// of either is asked for again.
+    cache_asked_for: Option<(PathBuf, PathBuf)>,
+    /// The note `zip shaders` leaves when done, as it was at the last check
+    /// (when written; `None`: not there), and when it was last looked at:
+    /// a preload that ends in its own window is seen by its change.
+    note_seen: Option<std::time::SystemTime>,
+    note_looked: Option<std::time::Instant>,
+}
+
+/// How often the note of a finished preload is looked at.
+const NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What `zip cache-check` answered (`apps/zip/src/cache_check.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CacheReport {
+    /// The note of a finished `zip shaders`, where `zip` keeps it.
+    note: PathBuf,
+    /// Shader entries in the cache, and those read at this check.
+    entries: u64,
+    read: u64,
+    /// Entries a run could not have read.
+    unreadable: u64,
+    /// Staging files nobody finished, empty files, and what was removed of
+    /// all those.
+    left_over: u64,
+    empty: u64,
+    removed: u64,
+    /// `yes`, or why not: `never`, `translator`, `game`, `damaged`.
+    warmed: String,
+}
+
+impl CacheReport {
+    /// The `name=value` lines of `zip cache-check`; `None` without its
+    /// `warmed` line (an older `zip`, or something else printed).
+    fn parse(text: &str) -> Option<Self> {
+        let value = |name: &str| text.lines().find_map(|l| l.trim().strip_prefix(name)?.strip_prefix('='));
+        let number = |name: &str| value(name).and_then(|v| v.parse().ok()).unwrap_or(0);
+        Some(CacheReport {
+            warmed: value("warmed")?.to_owned(),
+            note: PathBuf::from(value("note").unwrap_or_default()),
+            entries: number("shaders.entries"),
+            read: number("shaders.read"),
+            unreadable: number("shaders.unreadable"),
+            left_over: number("left_over"),
+            empty: number("empty"),
+            removed: number("removed"),
+        })
+    }
+
+    /// Why a run cannot start, for the window; `None` when it can.
+    fn problem(&self) -> Option<String> {
+        const PRELOAD: &str = "pulsa «Precargar shaders» y espera a que termine";
+        Some(match self.warmed.as_str() {
+            "yes" => return None,
+            "never" => format!("Los shaders del juego no están en la caché: {PRELOAD}."),
+            "translator" => format!(
+                "Los shaders de la caché son de otra versión de zip, de otros ajustes o de otra tarjeta: {PRELOAD}."
+            ),
+            "game" => format!("Los shaders de la caché son de otra carpeta de juego: {PRELOAD}."),
+            "damaged" => format!(
+                "Había {} shaders dañados en la caché{}: {PRELOAD} para rehacerlos.",
+                self.unreadable,
+                if self.removed > 0 { " y se han quitado" } else { "" }
+            ),
+            other => format!("La caché no está lista ({other}): {PRELOAD}."),
+        })
+    }
+
+    /// What the check found and did, for the status line; `None` when the
+    /// cache was whole.
+    fn found(&self) -> Option<String> {
+        (self.unreadable + self.left_over + self.empty > 0).then(|| {
+            format!(
+                "Caché revisada: {} shaders dañados, {} archivos a medias y {} vacíos; {} quitados.",
+                self.unreadable, self.left_over, self.empty, self.removed
+            )
+        })
+    }
+}
+
+/// Where the launcher is with the cache's check.
+#[derive(Debug, Default)]
+enum CacheState {
+    /// Not asked yet (no `zip.exe` or no game chosen, or about to be).
+    #[default]
+    Unknown,
+    Checking(std::sync::mpsc::Receiver<Result<CacheReport, String>>),
+    Known(CacheReport),
+    /// `zip cache-check` could not be run, or said nothing of use.
+    Failed(String),
 }
 
 /// Bytes and files under `dir`; links are not followed, and what cannot be
@@ -747,7 +841,122 @@ impl Launcher {
             config_output: String::new(),
             confirm_clear: None,
             clearing: None,
+            cache: CacheState::Unknown,
+            cache_asked_for: None,
+            note_seen: None,
+            note_looked: None,
             root,
+        }
+    }
+
+    /// The `zip.exe` and the game's folder the cache is checked for.
+    fn cache_wanted(&self) -> Option<(PathBuf, PathBuf)> {
+        Some((self.zip_exe()?.clone(), self.game_dir()?))
+    }
+
+    /// `zip cache-check --repair --game <folder>`: what a run could not
+    /// read goes now, not in the middle of play.
+    fn cache_check_args(game_dir: &Path) -> Vec<String> {
+        ["cache-check", "--repair", "--game"].map(str::to_owned).into_iter().chain([display(game_dir)]).collect()
+    }
+
+    /// Asks `zip` about the cache on a thread of its own (it opens the card
+    /// and reads the shader entries written since the last time); `update`
+    /// reads the answer.
+    fn check_cache(&mut self, ctx: &egui::Context) {
+        let Some((zip, game_dir)) = self.cache_wanted() else {
+            return;
+        };
+        let mut command = Command::new(&zip);
+        command.args(Self::cache_check_args(&game_dir)).current_dir(&self.root);
+        for name in MANAGED_VARS {
+            command.env_remove(name);
+        }
+        // (As the preload: the set of translations is the same as a run's,
+        // none of the variables the launcher sets is part of it.)
+        command.envs(self.preload_env());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let answer = match command.output() {
+                Ok(out) => CacheReport::parse(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+                    let said = String::from_utf8_lossy(&out.stderr);
+                    let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no dijo nada");
+                    format!("zip cache-check terminó con {}: {last}", out.status)
+                }),
+                Err(e) => Err(format!("no se pudo ejecutar zip cache-check: {e}")),
+            };
+            let _ = tx.send(answer);
+            ctx.request_repaint();
+        });
+        self.cache = CacheState::Checking(rx);
+        self.cache_asked_for = Some((zip, game_dir));
+    }
+
+    /// When the note of a finished preload was written, if it is there.
+    fn note_written(&self) -> Option<std::time::SystemTime> {
+        match &self.cache {
+            CacheState::Known(report) => std::fs::metadata(&report.note).and_then(|m| m.modified()).ok(),
+            _ => None,
+        }
+    }
+
+    /// Keeps `cache` up to date: takes the answer of a check, and asks
+    /// again when the `zip.exe` or the game changed, or the note of a
+    /// preload did (one that ended, or began, in its own window).
+    fn follow_cache(&mut self, ctx: &egui::Context) {
+        if let CacheState::Checking(answer) = &self.cache {
+            let Ok(answer) = answer.try_recv() else { return };
+            self.cache = match answer {
+                Ok(report) => {
+                    if let Some(found) = report.found() {
+                        self.status = found;
+                    }
+                    CacheState::Known(report)
+                }
+                Err(why) => CacheState::Failed(why),
+            };
+            self.note_seen = self.note_written();
+            self.note_looked = Some(std::time::Instant::now());
+        }
+        if self.clearing.is_some() {
+            return;
+        }
+        let wanted = self.cache_wanted();
+        if wanted.is_none() {
+            self.cache = CacheState::Unknown;
+            self.cache_asked_for = None;
+            return;
+        }
+        let mut ask = wanted != self.cache_asked_for;
+        if !ask && self.note_looked.is_none_or(|at| at.elapsed() >= NOTE_EVERY) {
+            self.note_looked = Some(std::time::Instant::now());
+            ask = matches!(self.cache, CacheState::Known(_)) && self.note_written() != self.note_seen;
+        }
+        if ask {
+            self.check_cache(ctx);
+        }
+        // (So the note is looked at with nobody touching the window.)
+        ctx.request_repaint_after(NOTE_EVERY);
+    }
+
+    /// What of the cache stops a run, if anything; nothing while there is
+    /// no `zip.exe` or no game (those are said by themselves).
+    fn cache_problem(&self) -> Option<String> {
+        self.cache_wanted()?;
+        match &self.cache {
+            CacheState::Unknown | CacheState::Checking(_) => {
+                Some("Revisando la caché de shaders: espera a que termine.".to_owned())
+            }
+            CacheState::Known(report) => report.problem(),
+            CacheState::Failed(why) => Some(format!(
+                "No se pudo revisar la caché ({why}). Sin revisarla no se inicia: comprueba que zip.exe es de esta versión."
+            )),
         }
     }
 
@@ -788,6 +997,9 @@ impl Launcher {
         } else if !Path::new(s.game_exe.trim()).is_file() {
             problems.push("El ejecutable del juego no existe.".into());
         }
+        // A run translates no shader while it plays: all of the game's are
+        // in the cache first, and none of them damaged.
+        problems.extend(self.cache_problem());
         if s.fsr_version.on() {
             if let Some(why) = s.fsr_quality.unavailable(self.at_4k_on_series_x()) {
                 problems.push(format!("FSR {}: {why}", s.fsr_quality.label()));
@@ -1608,7 +1820,10 @@ impl eframe::App for Launcher {
         {
             self.status = message;
             self.clearing = None;
+            // (What was in it is gone: asked again.)
+            self.cache_asked_for = None;
         }
+        self.follow_cache(ctx);
         self.clear_cache_dialog(ctx);
         let problems = self.problems();
         let warnings = self.warnings();
@@ -1655,7 +1870,8 @@ impl eframe::App for Launcher {
                             "Traduce todos los shaders del juego a la caché (zip shaders) y crea \
                              los pipelines que guardaron otras ejecuciones (zip warm), para que \
                              el juego no se trabe compilándolos. Tarda unos minutos la primera \
-                             vez; después solo hace lo que falte.",
+                             vez; después solo hace lo que falte. Hasta que termine de traducir \
+                             no se puede iniciar el juego.",
                         )
                         .on_disabled_hover_text("Necesita zip.exe y el ejecutable del juego.");
                     if preload.clicked() {
@@ -1892,7 +2108,75 @@ mod tests {
             config_output: String::new(),
             confirm_clear: None,
             clearing: None,
+            cache: CacheState::Unknown,
+            cache_asked_for: None,
+            note_seen: None,
+            note_looked: None,
         }
+    }
+
+    /// A launcher with a `zip.exe` and a game chosen, both files that exist
+    /// (this test executable), as the cache's check wants them.
+    fn ready_launcher() -> Launcher {
+        let exe = std::env::current_exe().unwrap();
+        let mut l = launcher(Settings { game_exe: display(&exe), zip_exe: display(&exe), ..Settings::default() });
+        l.builds = vec![exe];
+        l
+    }
+
+    const ANSWER: &str = "cache=C:\\project\\cache\nnote=C:\\project\\cache\\shaders\\warmed.txt\nshaders.entries=4536\n\
+                          shaders.read=12\nshaders.unreadable=0\nshaders.earlier_build=3\nleft_over=0\nempty=0\nremoved=0\nwarmed=yes\n";
+
+    #[test]
+    fn the_answer_of_the_cache_check_is_read() {
+        let report = CacheReport::parse(ANSWER).unwrap();
+        assert_eq!((report.entries, report.read, report.unreadable, report.removed), (4536, 12, 0, 0));
+        assert_eq!(report.note, PathBuf::from(r"C:\project\cache\shaders\warmed.txt"));
+        assert!(report.problem().is_none() && report.found().is_none());
+        assert_eq!(CacheReport::parse("error: unrecognized subcommand 'cache-check'"), None, "an older zip");
+        let damaged = ANSWER
+            .replace("shaders.unreadable=0", "shaders.unreadable=7")
+            .replace("removed=0", "removed=8")
+            .replace("left_over=0", "left_over=1")
+            .replace("warmed=yes", "warmed=damaged");
+        let report = CacheReport::parse(&damaged).unwrap();
+        assert!(report.problem().unwrap().contains("7 shaders dañados en la caché y se han quitado"));
+        assert_eq!(report.found().unwrap(), "Caché revisada: 7 shaders dañados, 1 archivos a medias y 0 vacíos; 8 quitados.");
+    }
+
+    /// No run without every shader of the game in the cache: not while the
+    /// cache is being checked, not when the check could not be made, and not
+    /// for any of the reasons `zip cache-check` gives.
+    #[test]
+    fn a_run_starts_only_with_the_shaders_warmed() {
+        let mut l = ready_launcher();
+        assert_eq!(
+            Launcher::cache_check_args(Path::new(r"D:\my game")),
+            ["cache-check", "--repair", "--game", r"D:\my game"]
+        );
+        assert!(l.problems().join("\n").contains("Revisando la caché de shaders"), "not asked yet");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        l.cache = CacheState::Checking(rx);
+        assert!(l.problems().join("\n").contains("Revisando la caché de shaders"));
+        l.cache = CacheState::Failed("zip cache-check terminó con 2".to_owned());
+        assert!(l.problems().join("\n").contains("Sin revisarla no se inicia"));
+        for (why, said) in [
+            ("never", "no están en la caché"),
+            ("translator", "otra versión de zip"),
+            ("game", "otra carpeta de juego"),
+            ("damaged", "dañados"),
+            ("something new", "no está lista (something new)"),
+        ] {
+            l.cache = CacheState::Known(CacheReport::parse(&ANSWER.replace("warmed=yes", &format!("warmed={why}"))).unwrap());
+            let problems = l.problems().join("\n");
+            assert!(problems.contains(said) && problems.contains("Precargar shaders"), "{why}: {problems}");
+        }
+        l.cache = CacheState::Known(CacheReport::parse(ANSWER).unwrap());
+        assert_eq!(l.problems(), Vec::<String>::new());
+        // Without a game there is nothing to check, and that is what is said.
+        l.settings.game_exe.clear();
+        l.cache = CacheState::Unknown;
+        assert_eq!(l.problems(), ["Elige el ejecutable del juego."]);
     }
 
     #[test]

@@ -429,8 +429,12 @@ pub fn run(
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
     let cfg = zip_core::Config::load()?;
-    zip_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let shaders_dir = cfg.cache_subdir("shaders")?;
+    zip_hle::modules::d3d12x::use_shader_cache(shaders_dir.clone());
     let paths = crate::default_paths(paths)?;
+    // Until this has been through every file, the cache is not warmed
+    // (`zip cache-check`): a run stopped half way says nothing.
+    crate::cache_check::unmark(&shaders_dir);
     let threads = worker_threads(jobs);
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
@@ -503,10 +507,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
             }
         );
     }
-    for (why, (n, hash)) in failed {
+    for (why, (n, hash)) in &failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
     println!("{scan}");
+    let failed = failed.values().map(|f| f.0).sum::<usize>();
+    if let Err(why) = crate::cache_check::mark(&shaders_dir, &paths, done.load(Ordering::Relaxed), failed) {
+        eprintln!("could not note that the shaders are in the cache ({why}): `zip cache-check` will say they are not");
+    }
     Ok(())
 }
 

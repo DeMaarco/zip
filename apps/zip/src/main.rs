@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod cache_check;
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -172,6 +173,25 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Whether the cache is whole and holds every shader of the game, as
+    /// `name=value` lines (the launcher asks before it lets a run start).
+    /// Shader entries a run could not read are counted; so are staging
+    /// files nobody finished. `warmed` is `yes` once `zip shaders` has been
+    /// through the game for this translator, these settings and this card.
+    CacheCheck {
+        /// The game's folder: `warmed` is `yes` only if `zip shaders` went
+        /// through it.
+        #[arg(long)]
+        game: Option<PathBuf>,
+        /// Remove what was found damaged or left over (the shaders removed
+        /// are translated again by `zip shaders`).
+        #[arg(long)]
+        repair: bool,
+        /// Read every shader entry, not only those written since the last
+        /// check.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -268,6 +288,7 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        Command::CacheCheck { game, repair, all } => cache_check::run(game, repair, all),
     }
 }
 

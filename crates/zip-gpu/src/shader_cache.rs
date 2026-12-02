@@ -197,6 +197,40 @@ pub(crate) fn translation() -> [u8; BUILD_LEN] {
     build()
 }
 
+/// [`translation`] as text, for the note `zip shaders` leaves of what it
+/// translated for and `zip cache-check` compares with it. The host is opened
+/// first, as [`precompile`] does: what the card can do is part of it.
+pub fn translation_id() -> String {
+    let _ = crate::host::host();
+    build().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a file of the cache holds ([`entry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    /// A translation a run reads; `this_build`: made by this build of the
+    /// translator (one of an earlier build is served as it is, or belongs
+    /// to a version no run asks for any more).
+    Shader { this_build: bool },
+    /// A container kept as its error ([`encode_failure`]).
+    Failure { this_build: bool },
+    /// Neither: a run would remove it and translate again, in the middle of
+    /// play.
+    Unreadable,
+}
+
+/// What the bytes of a cache file are, by the reading a run does of them
+/// ([`cached_by`]).
+pub fn entry(bytes: &[u8]) -> Entry {
+    if let Some((_, made_by)) = decode_failure(bytes) {
+        return Entry::Failure { this_build: made_by == SOURCE.as_bytes() };
+    }
+    match decode(bytes) {
+        Some((_, made_by)) => Entry::Shader { this_build: made_by == SOURCE.as_bytes() },
+        None => Entry::Unreadable,
+    }
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`zip shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
