@@ -6469,10 +6469,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
         }
     };
-    // Copies placed in the title's memory (`ZIP_PORT_CONSTANTS=1`,
-    // `ZIP_INPLACE=2`; off by default) are made under the write lock, as
-    // before.
-    if crate::port::on() || crate::inplace::level() >= 2 {
+    // Copies placed in the title's memory (`ZIP_PORT_CONSTANTS=1`; off by
+    // default) are made under the write lock, as before.
+    if crate::port::on() {
         return lookup_locked(address, end, len, any);
     }
     // The host buffer is made outside `BUFFERS`'s write lock: its creation
@@ -6723,21 +6722,11 @@ fn lookup_locked(address: u64, end: u64, len: u64, any: bool) -> Option<Arc<Shad
     if entry.shadow.is_none() {
         changed(key.0, entry.end);
         let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
-        let size = len.next_multiple_of(1 << 16);
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `ZIP_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
+        // title's 32-bit graphics heap in place, big or not. Other title
+        // buffers are always copies (`crate::inplace::on` places windows
+        // only).
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -7185,7 +7174,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     };
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_window(start, len)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         return finish(shadow);
     }

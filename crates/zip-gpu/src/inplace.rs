@@ -62,31 +62,30 @@ pub(crate) fn probe_level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("ZIP_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `ZIP_INPLACE`: 0 (unset) off. 1: a window of title memory outside
-/// buffers that lies in private memory committed whole is not copied: a
-/// part of the title's allocation is opened as a host heap and the window
-/// is a buffer placed over it ([`place_for`]). 2: title buffers too,
-/// except the big ones in the card's memory.
+/// `ZIP_INPLACE=1` (any number but 0; unset: off): a window of title
+/// memory outside buffers that lies in private memory committed whole is
+/// not copied: a part of the title's allocation is opened as a host heap
+/// and the window is a buffer placed over it ([`place_window`]).
 ///
-/// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
-/// memory (the page pool) is turned down here: its section is made
-/// reserved, which the host refuses, and what a view shows changes when
-/// the title maps pages.
+/// What it covers is private memory (`XMemVirtualAlloc`'s). View memory
+/// (the page pool) is turned down here: its section is made reserved,
+/// which the host refuses, and what a view shows changes when the title
+/// maps pages.
 ///
-/// What it assumes, for 2: nothing reads title memory that a submission
-/// not yet run writes through such a buffer. With every submission waited
-/// for (the default) that holds; with `ZIP_LATE_WAIT` it does not,
-/// since the flights' rules know shader writes only by the ranges copies
-/// declare. Do not combine 2 with late wait.
+/// Title buffers are not placed here (a second stage, `2`, did that and is
+/// gone): a submission not yet run may write through such a buffer, and
+/// with the relay (`crate::host::relay`) the flights' rules know shader
+/// writes only by the ranges copies declare. Renderer port 1
+/// (`crate::port`) places those it covers.
 ///
 /// shortcut: while a window is in place the title cannot decommit, free
 /// or protect its pages (the call fails with error 87; the probe shows
 /// it). The title's heaps are allocated once and kept, and nothing of the
 /// kind was seen; [`title_memory_freeing`] is there for the runtime to
 /// call before such a call once it takes them over.
-pub(crate) fn level() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("ZIP_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZIP_INPLACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).is_some_and(|n| n > 0))
 }
 
 /// The most title memory in place at once, in bytes
@@ -131,10 +130,10 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
-/// buffers or a title buffer, if [`level`] asks for it and the memory can
-/// be opened; `None` leaves the caller to make a copy, as before.
-pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if level() < if window { 1 } else { 2 } {
+/// buffers, if [`on`] and the memory can be opened; `None` leaves the
+/// caller to make a copy, as before.
+pub(crate) fn place_window(start: u64, len: u64) -> Option<Placed> {
+    if !on() {
         return None;
     }
     // View memory: known from the runtime without asking Windows.
@@ -149,9 +148,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     let host = crate::host::host()?;
     match place_part(&host.device, start, len) {
         Ok(placed) => {
-            let at = if window { 0 } else { 2 };
-            STATS[at].fetch_add(1, Ordering::Relaxed);
-            STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+            STATS[0].fetch_add(1, Ordering::Relaxed);
+            STATS[1].fetch_add(len, Ordering::Relaxed);
             Some(placed)
         }
         Err(None) => {
@@ -168,14 +166,14 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 }
 
 /// Something placed elsewhere (`crate::port`) in the same form: counted as
-/// [`place_for`] counts, so that [`gone`] takes it off again.
+/// [`place_window`] counts, so that [`gone`] takes it off again.
 pub(crate) fn counted(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_add(1, Ordering::Relaxed);
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// What [`place_for`] gave is gone.
+/// What [`place_window`] or `crate::port` gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
     STATS[at].fetch_sub(1, Ordering::Relaxed);
@@ -198,7 +196,7 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     STATS[7].fetch_add(gone, Ordering::Relaxed);
 }
 
-/// The line of what is in place, every ten seconds while [`level`] is on.
+/// The line of what is in place, every ten seconds while [`on`].
 fn say() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -1263,7 +1261,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    if on() {
         say();
     }
     if probe_level() == 0 {
