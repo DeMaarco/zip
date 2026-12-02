@@ -154,6 +154,23 @@ pub(crate) fn before(line: &str, key: &str) -> Option<f64> {
     head.rsplit(' ').next()?.parse().ok()
 }
 
+/// A value of the memory line of every minute (`memory trend, minute 3:
+/// private 22591 MB, title copies 4509, ...; since the first line: ...`):
+/// megabytes of the entry `name`, or with `count` the entry of the same name
+/// that is a number alone. `None` for a line that is not one, and for a log
+/// of a version that did not write that entry.
+pub(crate) fn trend(line: &str, name: &str, count: bool) -> Option<f64> {
+    let values = line.split_once("memory trend, minute ")?.1.split_once(": ")?.1;
+    values.split(';').next()?.split(", ").find_map(|entry| {
+        let value = entry.strip_prefix(name)?.strip_prefix(' ')?;
+        match (value.strip_suffix(" MB"), count) {
+            (Some(mb), false) => mb.parse().ok(),
+            (None, true) => value.parse().ok(),
+            _ => None,
+        }
+    })
+}
+
 /// Seconds since midnight of a line's timestamp (`2026-12-01T17:03:12.0Z`).
 fn seconds(line: &str) -> Option<f64> {
     let time = line.get(11..line.find('Z')?)?;
@@ -393,6 +410,43 @@ pub fn summary(text: &str) -> String {
             shared.max(),
         );
     }
+    // The memory line of every minute (every build writes it): the card at
+    // the last one, and whether what it holds of the title's textures could
+    // go (entries a version did not write yet are left out).
+    let minutes: Vec<&&str> = lines.iter().filter(|l| trend(l, "card used", false).is_some()).collect();
+    if let Some(l) = minutes.last() {
+        let mb = |name: &str| trend(l, name, false);
+        let most = minutes.iter().filter_map(|l| trend(l, "card used", false)).fold(0.0, f64::max);
+        // (The heartbeat's line above says the same, more often, where a
+        // log has it.)
+        if vram.values.is_empty() {
+            let _ = writeln!(
+            out,
+            "card memory by the minute ({} lines): {:.0} of {:.0} MB at the last, {most:.0} MB at most; shared {:.0} MB; host textures {:.0} MB",
+            minutes.len(),
+            mb("card used").unwrap_or(f64::NAN),
+            mb("card budget").unwrap_or(f64::NAN),
+                mb("shared used").unwrap_or(f64::NAN),
+                mb("host textures").unwrap_or(f64::NAN),
+            );
+        }
+        if let (Some(alive), Some(idle_10), Some(idle_60)) =
+            (mb("title textures"), mb("title textures idle 10 s"), mb("title textures idle 60 s"))
+        {
+            let n = |name: &str| trend(l, name, true).unwrap_or(f64::NAN);
+            let _ = writeln!(
+                out,
+                "the title's textures on the card: {alive:.0} MB in {:.0}, of them not asked for in 10 s {idle_10:.0} MB ({:.0} %), in 60 s {idle_60:.0} MB; let go since the start {:.0} MB in {:.0}, made again {:.0} MB in {:.0}; free in texture blocks {:.0} MB",
+                n("title textures"),
+                if alive > 0.0 { idle_10 / alive * 100.0 } else { 0.0 },
+                mb("textures let go").unwrap_or(f64::NAN),
+                n("textures let go"),
+                mb("textures made again").unwrap_or(f64::NAN),
+                n("textures made again"),
+                mb("texture blocks free").unwrap_or(f64::NAN),
+            );
+        }
+    }
     let refused = lines
         .iter()
         .rev()
@@ -544,6 +598,31 @@ mod tests {
         ] {
             assert!(s.contains(expected), "missing {expected:?} in:\n{s}");
         }
+    }
+
+    /// The memory line of every minute: megabytes and counts of one name are
+    /// told apart, and a log of a version without the texture entries still
+    /// gets its card line.
+    #[test]
+    fn the_memory_line_of_every_minute_is_read() {
+        let old = "2026-12-02T13:49:38.0Z  INFO zip_gpu::memtrend: memory trend, minute 2: private 20406 MB, card used 9438 MB, card budget 10573 MB, shared used 2927 MB, shared budget 15162 MB, title copies 3323 MB, title copies 4532, host textures 5271 MB, host textures 48645; since the first line: host textures +520 MB\n";
+        let new = "2026-12-02T13:50:38.0Z  INFO zip_gpu::memtrend: memory trend, minute 3: private 22591 MB, card used 10546 MB, card budget 10509 MB, shared used 3387 MB, shared budget 15162 MB, title copies 3911 MB, title copies 4509, host textures 6401 MB, host textures 64731, texture blocks 5440 MB, texture blocks free 132 MB, title textures 4244 MB, title textures 65408, title textures idle 10 s 1061 MB, title textures idle 60 s 300 MB, textures let go 900 MB, textures let go 7000, textures made again 200 MB, textures made again 1500; since the first line: title textures +1200 MB\n";
+        assert_eq!(trend(new, "title copies", false), Some(3911.0));
+        assert_eq!(trend(new, "title copies", true), Some(4509.0));
+        assert_eq!(trend(new, "title textures", false), Some(4244.0), "not the idle ones, not what grew");
+        assert_eq!(trend(new, "title textures", true), Some(65408.0));
+        assert_eq!(trend(old, "title textures", false), None);
+        assert_eq!(trend("2026-12-02T13:50:38.0Z  INFO zip: card used 5 MB", "card used", false), None);
+
+        let s = summary(old);
+        assert!(s.contains("card memory by the minute (1 lines): 9438 of 10573 MB at the last, 9438 MB at most; shared 2927 MB; host textures 5271 MB"), "{s}");
+        assert!(!s.contains("the title's textures on the card"), "{s}");
+        let s = summary(&format!("{old}{new}"));
+        assert!(s.contains("card memory by the minute (2 lines): 10546 of 10509 MB at the last, 10546 MB at most"), "{s}");
+        assert!(
+            s.contains("the title's textures on the card: 4244 MB in 65408, of them not asked for in 10 s 1061 MB (25 %), in 60 s 300 MB; let go since the start 900 MB in 7000, made again 200 MB in 1500; free in texture blocks 132 MB"),
+            "{s}"
+        );
     }
 
     /// The texture pass is read while playing only, and with it how much of

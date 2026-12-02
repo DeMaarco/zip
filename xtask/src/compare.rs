@@ -11,7 +11,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::runlog::{Stats, before, num, unix};
+use crate::runlog::{Stats, before, num, trend, unix};
 
 /// Frame lines with fewer draws are not the world.
 const WORLD_DRAWS: f64 = 1000.0;
@@ -52,7 +52,23 @@ struct Run {
     /// Pipelines made in the run.
     pipelines: f64,
     free_ram: f64,
+    /// Of the last memory line up to the end of play, in megabytes: the
+    /// card's memory in use and its budget, the host copies of the title's
+    /// textures, those not asked for in 10 and 60 s, and those let go and
+    /// made again since the start. `None` where the log has no such entry.
+    memory: [Option<f64>; 7],
 }
+
+/// The entries of the memory line [`Run::memory`] holds, in its order.
+const MEMORY: [&str; 7] = [
+    "card used",
+    "card budget",
+    "title textures",
+    "title textures idle 10 s",
+    "title textures idle 60 s",
+    "textures let go",
+    "textures made again",
+];
 
 /// The number before `key`, an opening bracket before it left out.
 fn bracketed(line: &str, key: &str) -> Option<f64> {
@@ -102,6 +118,10 @@ impl Run {
                 && let Some(free) = num(l, "PC RAM free ")
             {
                 run.free_ram = run.free_ram.min(free);
+            }
+            // (Once a minute: the stretch compared may hold none.)
+            if trend(l, MEMORY[0], false).is_some() && unix(l).is_some_and(|at| at <= last) {
+                run.memory = MEMORY.map(|name| trend(l, name, false));
             }
             // Of the stretch compared.
             let Some(at) = unix(l) else { continue };
@@ -182,6 +202,20 @@ fn table(old: &Run, new: &Run, seconds: f64) -> String {
     row("Esperas por memoria nueva por segundo", old.waits.map(|w| w.0), new.waits.map(|w| w.0));
     row("  ms por segundo, todos los hilos", old.waits.map(|w| w.1), new.waits.map(|w| w.1));
     row("Objetos dibujados por imagen", median(&old.draws), median(&new.draws));
+    for (i, what) in [
+        "Memoria de la tarjeta en uso (MB)",
+        "  su presupuesto (MB)",
+        "Texturas del juego en la tarjeta (MB)",
+        "  sin pedir en 10 s (MB)",
+        "  sin pedir en 60 s (MB)",
+        "Texturas soltadas desde el inicio (MB)",
+        "  vueltas a hacer (MB)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        row(what, old.memory[i], new.memory[i]);
+    }
 
     for (name, r) in [("antes", old), ("ahora", new)] {
         let _ = writeln!(out, "{name}: {} | {} | commit {}", r.began, r.card, if r.build.is_empty() { "?" } else { &r.build });
@@ -268,6 +302,25 @@ mod tests {
         for said in ["tarjetas distintas", "escena es distinta", "cambios sin commit"] {
             assert!(other.contains(said), "{other}");
         }
+    }
+
+    /// The memory line read is the last one up to the end of play; a log of
+    /// a version without the texture entries shows a dash for them.
+    #[test]
+    fn the_memory_line_before_the_end_of_play_is_read() {
+        let at = |time: &str, used: u32, more: &str| {
+            format!("2026-12-02T{time}.0Z  INFO zip_gpu::memtrend: memory trend, minute 1: private 20000 MB, card used {used} MB, card budget 10500 MB{more}; since the first line: nothing moved 16 MB or more\n")
+        };
+        let textures = ", title textures 4244 MB, title textures 65408, title textures idle 10 s 1061 MB, title textures idle 60 s 300 MB, textures let go 900 MB, textures let go 7000, textures made again 200 MB";
+        let play = log("", "card", 100.0, 5000);
+        // (Play ends at 10:02:35; the menu's line comes after it.)
+        let old = Run::of(&(at("10:01:00", 9000, "") + &play + &at("10:04:00", 3000, "")), 60.0);
+        assert_eq!(old.memory, [Some(9000.0), Some(10500.0), None, None, None, None, None]);
+        let new = Run::of(&(at("10:01:00", 9000, "") + &at("10:02:00", 10000, textures) + &play), 60.0);
+        assert_eq!(new.memory, [10000.0, 10500.0, 4244.0, 1061.0, 300.0, 900.0, 200.0].map(Some));
+        let t = table(&old, &new, 60.0);
+        assert!(t.lines().any(|l| l.starts_with("Memoria de la tarjeta en uso (MB)") && l.ends_with("+11 %")), "{t}");
+        assert!(t.lines().any(|l| l.starts_with("  sin pedir en 10 s (MB)") && l.contains(" - ") && l.contains("1061.0")), "{t}");
     }
 
     #[test]
