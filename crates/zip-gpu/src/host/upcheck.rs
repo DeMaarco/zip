@@ -668,7 +668,7 @@ mod tests {
     }
 
     /// The tests below want processes of their own with the relay on: each
-    /// `ZIP_RELAY=2 ZIP_RELAY_COPY=1 ZIP_UPCOPY_CHECK=1 cargo
+    /// `ZIP_RELAY=1 ZIP_RELAY_COPY=1 ZIP_UPCOPY_CHECK=1 cargo
     /// test -p zip-gpu --lib upcheck -- --ignored --test-threads=1
     /// <name>`.
     const LEN: usize = 4 << 20;
@@ -699,7 +699,7 @@ mod tests {
         assert!(!base.is_null());
         crate::shadow::register(resource, base as u64, len as u64);
         let shadow = crate::shadow::find(base as u64, 64).expect("a copy");
-        assert!(super::super::relay_exact() && super::super::relay_copy(), "set ZIP_RELAY=2 ZIP_RELAY_COPY=1");
+        assert!(super::super::relay() && super::super::relay_copy(), "set ZIP_RELAY=1 ZIP_RELAY_COPY=1");
         // SAFETY: `len` bytes just committed.
         (unsafe { std::slice::from_raw_parts_mut(base, len) }, base as usize, shadow)
     }
@@ -755,7 +755,7 @@ mod tests {
     /// next refresh of the 64 KiB sent it up. Now the fetch goes behind it,
     /// with or without the check.
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 (ZIP_FETCH_CHECK=1 or not) and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 (ZIP_FETCH_CHECK=1 or not) and a process of its own"]
     fn a_result_caught_in_between_is_put_right() {
         let Some(host) = host() else {
             return;
@@ -808,7 +808,7 @@ mod tests {
     /// air at the same copy is fetched on the drawing queue, behind it, and
     /// comes back as that flight left it, never from the middle of it.
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 and a process of its own"]
     fn a_fetch_never_runs_beside_a_flight_that_writes_its_copy() {
         let Some(host) = host() else {
             return;
@@ -854,7 +854,7 @@ mod tests {
     /// not known. The title writes another byte of the piece: it goes up
     /// whole, with title memory's older bytes, and the check says so.
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 ZIP_UPCOPY_CHECK=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 ZIP_UPCOPY_CHECK=1 and a process of its own"]
     fn the_check_finds_an_undeclared_write_undone() {
         let Some(host) = host() else {
             return;
@@ -887,7 +887,7 @@ mod tests {
     /// A shader that writes through views it picks: its buffer is found when
     /// it comes to it in turn, and what it writes from then on is landed.
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 ZIP_PICKED_WRITES=2 ZIP_PICKED_MB=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 ZIP_PICKED_WRITES=2 ZIP_PICKED_MB=1 and a process of its own"]
     fn writes_through_picked_views_come_back() {
         let Some(host) = host() else {
             return;
@@ -993,13 +993,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 and a process of its own"]
     fn each_submission_reads_its_own_copy_on_the_card() {
         each_reads_its_own(LEN, 0x7777, true);
     }
 
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 ZIP_CARD_ALL=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 ZIP_CARD_ALL=1 and a process of its own"]
     fn each_submission_reads_its_own_copy_in_pc_memory() {
         each_reads_its_own(256 << 10, 0x8888, std::env::var_os("ZIP_CARD_ALL").is_some_and(|v| v == "1"));
     }
@@ -1154,7 +1154,7 @@ mod tests {
 
     /// Two buffers with two sides.
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 and a process of its own"]
     fn copies_stand_where_the_list_has_them_on_the_card() {
         in_order(0x9100, [LEN, LEN, LEN]);
     }
@@ -1162,13 +1162,13 @@ mod tests {
     /// One in the card's memory, one in the PC's (one side without
     /// `ZIP_CARD_ALL`).
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 and a process of its own"]
     fn copies_stand_where_the_list_has_them_mixed() {
         in_order(0x9200, [LEN, 256 << 10, 256 << 10]);
     }
 
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 and a process of its own"]
     fn copies_stand_where_the_list_has_them_in_pc_memory() {
         in_order(0x9300, [256 << 10, 256 << 10, LEN]);
     }
@@ -1176,7 +1176,7 @@ mod tests {
     /// As the title records it: copy, draw, copy, draw in one list; a source
     /// a shader writes first; a counter copied to zero and counted up.
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 and a process of its own"]
     fn copy_draw_copy_draw() {
         let Some(host) = host() else {
             return;
@@ -1244,7 +1244,7 @@ mod tests {
     /// the end title memory and the card hold what each wrote last. (A byte
     /// is written by flights or by the title, not both at a time.)
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_RELAY_COPY=1 and a process of its own"]
     fn declared_writes_beside_the_titles_own_stay() {
         let Some(host) = host() else {
             return;

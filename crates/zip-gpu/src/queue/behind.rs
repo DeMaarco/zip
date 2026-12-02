@@ -913,7 +913,7 @@ pub(super) fn leave() {
 fn started() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::host::late_free_present() || !super::cuts() {
+        if !crate::host::late() || !super::cuts() {
             tracing::warn!("ZIP_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them");
             return false;
         }

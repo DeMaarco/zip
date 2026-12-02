@@ -1098,7 +1098,7 @@ mod card_tests {
 
 /// Whether the copy-back of what shaders wrote runs on a thread of its own,
 /// beside the submitting thread and outside the submission lock
-/// (`ZIP_RELAY=1` or `2`; off by default; not with kept snapshots,
+/// (on by default; `ZIP_RELAY=0` turns it off; not with kept snapshots,
 /// [`keeps`]). `crate::host::relay` says what it does; here it changes
 /// what a copy keeps:
 ///
@@ -1114,12 +1114,11 @@ mod card_tests {
 ///   had not received from bytes the card wrote.
 pub(crate) fn relay() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // On by default (stage 2, `crate::host::relay_exact`); `ZIP_RELAY=0`
-    // turns it off, `=1` asks for the first stage.
-    // The crate's own tests run without it unless they ask: several of
-    // them look at title memory right after a submission, which the
-    // relay's landing thread may still be writing.
-    *ON.get_or_init(|| std::env::var("ZIP_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
+    // On by default; `ZIP_RELAY=0` turns it off (every submission waited
+    // for). The crate's own tests run without it unless they ask
+    // (`ZIP_RELAY=1`): several of them look at title memory right after a
+    // submission, which the relay's landing thread may still be writing.
+    *ON.get_or_init(|| std::env::var("ZIP_RELAY").map_or(!cfg!(test), |v| v.trim() != "0") && !keeps())
 }
 
 /// The submission being prepared (its number among those started): what
@@ -3275,7 +3274,7 @@ mod piece_tests {
 /// copy never took, and the title had not written lately, was neither
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
 /// shaders read zeros there (fxceless/zip-fork#206: missing geometry
-/// with `ZIP_LATE_WAIT`/`ZIP_RELAY`).
+/// with the relay).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
@@ -4504,7 +4503,7 @@ impl Shadow {
     /// Where [`Shadow::stale_under_writes`] says yes: puts the bytes the
     /// title changed into the copy, in the ranges shaders may be writing,
     /// and only those bytes, so that what the shaders write beside them
-    /// stays (`crate::host::late_exact`). For each page of such a range
+    /// stays (`crate::host::late`). For each page of such a range
     /// that the title wrote since the copy last took it, title memory as
     /// it is now is compared with what the copy held when the range was
     /// given to the shaders: the copy's CPU side for a copy in the card's

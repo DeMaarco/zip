@@ -12,7 +12,7 @@ use crate::shadow::Shadow;
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
 /// submission that depend on them. Only with the relay's second stage
-/// (`relay_exact`).
+/// (`crate::host::relay`).
 ///
 /// Why: eleven dispatches a frame (the skinning passes, in two early
 /// submissions) write through a view of the title's whole 174 MB heap, at
@@ -587,7 +587,7 @@ fn does_of(
 /// list ([`BEHIND_PLACED`]) is done on the card in front of a submission of
 /// its own, behind that copy.
 pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
-    if stage() == 0 || !relay_exact() || !placed_order() || runs.len() < 2 {
+    if stage() == 0 || !relay() || !placed_order() || runs.len() < 2 {
         return None;
     }
     // (Most submissions have none.)
@@ -968,7 +968,7 @@ impl Host {
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
     pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
-        if stage() == 0 || !relay_exact() {
+        if stage() == 0 || !relay() {
             return None;
         }
         let _p2_cs = crate::phase2_prof::span(crate::phase2_prof::t::CS_TOTAL);
@@ -1674,13 +1674,13 @@ mod tests {
     }
 
     /// The whole way, in a process of its own with the relay on:
-    /// `ZIP_RELAY=2 ZIP_CARD_STEPS=2 cargo test -p zip-gpu --lib
+    /// `ZIP_RELAY=1 ZIP_CARD_STEPS=2 cargo test -p zip-gpu --lib
     /// card_steps -- --ignored --test-threads=1`. A flight's list writes
     /// part of what the next submission's copy reads, the title wrote the
     /// rest; the copy is done on the card behind the flight, and a second
     /// one reads what the first wrote. Title memory ends as on the CPU.
     #[test]
-    #[ignore = "wants ZIP_RELAY=2 ZIP_CARD_STEPS=2 and a process of its own"]
+    #[ignore = "wants ZIP_RELAY=1 ZIP_CARD_STEPS=2 and a process of its own"]
     fn a_copy_behind_a_flight_reads_what_the_flight_wrote() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 4 << 20;
@@ -1691,7 +1691,7 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        assert!(relay_exact() && stage() == 2, "set ZIP_RELAY=2 ZIP_CARD_STEPS=2");
+        assert!(relay() && stage() == 2, "set ZIP_RELAY=1 ZIP_CARD_STEPS=2");
         // Two title buffers: in the first a copy within it, from it into the
         // second, and back.
         let (title, start) = {
