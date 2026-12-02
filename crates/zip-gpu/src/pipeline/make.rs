@@ -45,6 +45,9 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// A pass over the screen that a frame waited its whole budget for and
+    /// that was still not made: later frames wait [`screen_late_budget`].
+    screen_waited_out: AtomicBool,
     /// A compute pipeline (never graphics): once-only compute passes such as
     /// the character head blend-shape map (`61e54e90adccaf6a`) permanently lose
     /// their output for the session if dropped on first bind.
@@ -81,6 +84,7 @@ impl Pending {
         key_bytes.copy_from_slice(&digest.as_bytes()[..16]);
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            screen_waited_out: AtomicBool::new(false),
             compute: graphics.is_none() && !shaders.is_empty(),
             shaders,
             graphics,
@@ -429,6 +433,30 @@ fn screen_budget() -> Duration {
     })
 }
 
+/// What a frame waits for a pass over the screen that an earlier frame
+/// already waited [`screen_budget`] for in vain (`ZIP_SCREEN_LATE_WAIT_MS`,
+/// 500 ms; 0: the whole budget every frame, as before). The workers make it
+/// whether a frame waits or not, and a frame that runs out of budget draws
+/// without it all the same: waiting the whole 10 s again only stops the
+/// title. On a cold pipeline cache (an RTX 3070, 1,921 pipelines made in
+/// play) one such pass sat 2.5 min behind the queue, and every frame of
+/// those minutes waited 10 s for it and then went without it (0.1 fps).
+/// The first wait for each pass keeps the whole budget, so a pass drawn
+/// once is waited for as long as before.
+fn screen_late_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("ZIP_SCREEN_LATE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500);
+        Duration::from_millis(millis)
+    })
+}
+
+/// The budget for a pass over the screen: the whole one until a frame has
+/// waited it out for this pass ([`screen_late_budget`]).
+fn screen_wait_budget(waited_out: bool, full: Duration, late: Duration) -> Duration {
+    if waited_out && !late.is_zero() { full.min(late) } else { full }
+}
+
 /// As [`screen_budget`], for compute pipelines (`ZIP_COMPUTE_WAIT_MS`,
 /// 10 s; 0: like regular graphics). Prevents once-only compute passes such as
 /// the character head blend-shape map (`61e54e90adccaf6a`) from being dropped
@@ -563,7 +591,8 @@ fn wait(p: &Pending, frame: u64) {
         };
         (2usize, b, !critical_compute && shared_budget())
     } else if screen {
-        (1usize, screen_budget(), shared_budget())
+        let waited_out = p.screen_waited_out.load(Ordering::Relaxed);
+        (1usize, screen_wait_budget(waited_out, screen_budget(), screen_late_budget()), shared_budget())
     } else {
         (0usize, wait_budget(), shared_budget())
     };
@@ -604,6 +633,11 @@ fn wait(p: &Pending, frame: u64) {
     WAITERS.fetch_sub(1, Ordering::AcqRel);
     let waited = started.elapsed().min(left);
     waiting.end();
+    // (Only a wait that had the whole budget: one that found the frame's
+    // budget partly spent by another thread has not waited it out.)
+    if screen && left >= budget && waited >= left && p.made.get().is_none() {
+        p.screen_waited_out.store(true, Ordering::Relaxed);
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -888,6 +922,17 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_pass_waited_out_once_waits_the_late_budget_after() {
+        let (full, late) = (Duration::from_secs(10), Duration::from_millis(500));
+        assert_eq!(screen_wait_budget(false, full, late), full, "the first wait keeps all of it");
+        assert_eq!(screen_wait_budget(true, full, late), late);
+        // 0: the whole budget every frame, as before.
+        assert_eq!(screen_wait_budget(true, full, Duration::ZERO), full);
+        // Never more than the whole one.
+        assert_eq!(screen_wait_budget(true, late, full), late);
+    }
 
     #[test]
     fn a_panicking_pipeline_is_refused_and_the_worker_continues() {

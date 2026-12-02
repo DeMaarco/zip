@@ -649,12 +649,70 @@ fn folder_size(dir: &Path) -> (u64, u64) {
 /// be removed, and the first error. A link is removed, not what it points
 /// at.
 fn empty_folder(dir: &Path) -> (usize, Option<String>) {
+    empty_folder_but(dir, |_| false)
+}
+
+/// The cache's folder of host pipelines, and the lists in it a clearing
+/// keeps: which pipelines the title drew with (`zip` starts them while the
+/// title loads), which take long, and the static samplers' order
+/// (`zip_gpu::pipeline::library`). A few dozen KB, and keyed by the
+/// title's shaders and state, not by a translator build.
+const PIPELINES_FOLDER: &str = "pipelines";
+const PIPELINE_LISTS: [&str; 3] = ["early-pipelines.txt", "slow-pipelines.txt", "static-samplers.txt"];
+
+/// Whether a clearing of the cache keeps `path`, a file of its pipelines'
+/// folder.
+fn kept_pipeline_list(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| PIPELINE_LISTS.contains(&n))
+}
+
+/// Clears the cache in `dir`: all of it but the pipeline lists
+/// ([`PIPELINE_LISTS`]). Without them the run after a clearing made every
+/// pipeline in play, none while the title loaded (an RTX 3070: 1,921 made,
+/// `started_early=0`, about 3 minutes at 0.1 fps); the pipelines
+/// themselves (the library, 214 MB there) still go.
+/// `ZIP_CLEAR_KEEPS_LISTS=0`: everything, as before.
+fn clear_cache_folder(dir: &Path) -> (usize, Option<String>) {
+    if !keeps_lists() {
+        return empty_folder(dir);
+    }
+    let pipelines = dir.join(PIPELINES_FOLDER);
+    let inside = empty_folder_but(&pipelines, kept_pipeline_list);
+    let (failed, first) = empty_folder_but(dir, |p| p == pipelines && p.is_dir());
+    (inside.0 + failed, inside.1.or(first))
+}
+
+/// Whether a clearing keeps the pipeline lists (`ZIP_CLEAR_KEEPS_LISTS=0`:
+/// no).
+fn keeps_lists() -> bool {
+    std::env::var_os("ZIP_CLEAR_KEEPS_LISTS").is_none_or(|v| v != "0")
+}
+
+/// The bytes and files a clearing of the cache in `dir` takes away.
+fn cache_to_clear(dir: &Path) -> (u64, u64) {
+    let (bytes, files) = folder_size(dir);
+    if !keeps_lists() {
+        return (bytes, files);
+    }
+    let kept = PIPELINE_LISTS
+        .iter()
+        .filter_map(|name| std::fs::metadata(dir.join(PIPELINES_FOLDER).join(name)).ok())
+        .filter(|m| m.is_file())
+        .fold((0, 0), |(b, f), m| (b + m.len(), f + 1));
+    (bytes.saturating_sub(kept.0), files.saturating_sub(kept.1))
+}
+
+/// As [`empty_folder`], leaving the entries `keep` asks for.
+fn empty_folder_but(dir: &Path, keep: impl Fn(&Path) -> bool) -> (usize, Option<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, None);
     };
     let (mut failed, mut first) = (0, None);
     for entry in entries.flatten() {
         let path = entry.path();
+        if keep(&path) {
+            continue;
+        }
         let removed = match entry.file_type() {
             Ok(kind) if kind.is_symlink() => std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path)),
             Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
@@ -1428,7 +1486,7 @@ impl Launcher {
 
     /// Asks before clearing the cache, saying how much it holds.
     fn ask_to_clear_cache(&mut self) {
-        let (bytes, files) = folder_size(&self.cache_dir());
+        let (bytes, files) = cache_to_clear(&self.cache_dir());
         if files == 0 {
             self.status = "La caché ya está vacía.".to_owned();
         } else {
@@ -1443,8 +1501,8 @@ impl Launcher {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let (bytes, _) = folder_size(&dir);
-            let message = match empty_folder(&dir) {
+            let (bytes, _) = cache_to_clear(&dir);
+            let message = match clear_cache_folder(&dir) {
                 (0, _) => format!("Caché borrada: {} liberados.", size_text(bytes)),
                 (failed, error) => format!(
                     "Caché borrada en parte: {failed} elementos no se pudieron borrar \
@@ -1482,8 +1540,9 @@ impl Launcher {
                     size_text(bytes)
                 ));
                 ui.label(
-                    "La próxima partida tardará más en arrancar y dará tirones hasta que zip los vuelva \
-                     a crear («Precargar shaders» lo adelanta). Las partidas guardadas no se tocan.",
+                    "Se conserva la lista de pipelines que usa el juego (unos KB), para que zip los vuelva \
+                     a crear mientras carga. Aun así la próxima partida tardará más en arrancar \
+                     («Precargar shaders» lo adelanta). Las partidas guardadas no se tocan.",
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -2317,6 +2376,25 @@ mod tests {
         // A folder that is not there: nothing to do, nothing failed.
         assert_eq!(folder_size(&cache), (0, 0));
         assert_eq!(empty_folder(&cache), (0, None));
+        // The cache's clearing keeps the pipeline lists, and only them.
+        let pipelines = cache.join(PIPELINES_FOLDER);
+        std::fs::create_dir_all(pipelines.join("sub")).unwrap();
+        std::fs::write(pipelines.join("host-pipelines.bin"), [0u8; 100]).unwrap();
+        std::fs::write(pipelines.join("other.txt"), [0u8; 3]).unwrap();
+        std::fs::write(pipelines.join("sub").join("early-pipelines.txt"), [0u8; 4]).unwrap();
+        for name in PIPELINE_LISTS {
+            std::fs::write(pipelines.join(name), [0u8; 10]).unwrap();
+        }
+        std::fs::write(cache.join("shaders.bin"), [0u8; 50]).unwrap();
+        assert_eq!(cache_to_clear(&cache), (157, 4));
+        assert_eq!(clear_cache_folder(&cache), (0, None));
+        let mut left: Vec<String> =
+            std::fs::read_dir(&pipelines).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, PIPELINE_LISTS);
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1, "only the pipelines' folder");
+        assert_eq!(cache_to_clear(&cache), (0, 0));
+        std::fs::remove_dir_all(&cache).unwrap();
         assert_eq!(size_text(5 * 1024 * 1024), "5 MB");
         assert_eq!(size_text(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
     }

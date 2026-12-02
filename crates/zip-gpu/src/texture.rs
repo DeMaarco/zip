@@ -511,6 +511,19 @@ fn with_read_keeping<R>(size: usize, keep: Option<usize>, f: impl FnOnce(&mut [u
     })
 }
 
+/// Whether a refresh of a partly mapped texture lets the runtime remap again
+/// as soon as the texture is copied out of title memory, not after it is
+/// hashed and detiled as well (`ZIP_TEXTURE_SHORT_HOLD=0`: after, as
+/// before). The copy is this thread's own, so nothing after it reads title
+/// memory. While the lock is held the runtime cannot remap, so a title thread
+/// mapping pages (`XMemMapPhysicalPages`) waits, and every refresh that
+/// asks for the lock after it waits behind it: an RTX 3070 run spent 112.8
+/// of its 125.2 ms a frame of texture refreshes (90 %) waiting there.
+fn short_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIP_TEXTURE_SHORT_HOLD").is_none_or(|v| v != "0"))
+}
+
 /// Whether a texture all of whose memory is mapped is read through the
 /// kernel's copy instead of in place (`ZIP_TEXTURE_COPY=1`; off by
 /// default). Round 3 of the memory work read every such texture that way
@@ -1400,7 +1413,7 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() {
+        let mut mapped = Some(if no_wait() {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
@@ -1410,7 +1423,7 @@ impl Staging {
             mapped
         } else {
             waited(2, crate::watch::title_memory_reading)
-        };
+        });
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
@@ -1428,6 +1441,11 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                // What follows reads this thread's copy alone: the runtime
+                // may remap again ([`short_hold`]).
+                if short_hold() {
+                    drop(mapped.take());
+                }
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
@@ -1457,7 +1475,7 @@ impl Staging {
             return with_title(self.memory, size, refresh_whole);
         }
         // SAFETY: committed memory of the texture's layout size, and it
-        // stays committed while `_mapped` is held.
+        // stays committed while `mapped` is held (it is, to the end).
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         refresh_whole(tiled)
     }
