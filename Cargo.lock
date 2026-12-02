@@ -4309,7 +4309,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -4523,7 +4523,7 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4542,7 +4542,7 @@ dependencies = [
 
 [[package]]
 name = "zip-core"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -4554,11 +4554,11 @@ dependencies = [
 
 [[package]]
 name = "zip-formats"
-version = "0.1.2"
+version = "0.1.5"
 
 [[package]]
 name = "zip-game"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "memchr",
  "zlib-rs",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "zip-gpu"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -4587,7 +4587,7 @@ dependencies = [
 
 [[package]]
 name = "zip-hle"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "opus-pure",
  "tempfile",
@@ -4604,7 +4604,7 @@ dependencies = [
 
 [[package]]
 name = "zip-launcher"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "eframe",
@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "zip-loader"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4629,7 +4629,7 @@ dependencies = [
 
 [[package]]
 name = "zip-pe"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "object",
  "thiserror 2.0.21",
@@ -4637,7 +4637,7 @@ dependencies = [
 
 [[package]]
 name = "zip-pipeline"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4648,7 +4648,7 @@ dependencies = [
 
 [[package]]
 name = "zip-shader"
-version = "0.1.2"
+version = "0.1.5"
 dependencies = [
  "thiserror 2.0.21",
  "windows 0.62.2",
