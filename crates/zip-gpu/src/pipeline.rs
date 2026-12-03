@@ -621,6 +621,14 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// The driver's compiler is making a pipeline, or made one moments ago:
+/// what [`making`] counts is then (partly) compiled, not only loaded from
+/// the pipeline library.
+#[cfg(windows)]
+pub(crate) fn compiling() -> bool {
+    library::compiling()
+}
+
 /// Whether dropped draws/dispatches are tallied by reason (`ZIP_DROP_LOG=1`
 /// in release builds; always on with `diagnostics`).
 #[cfg(windows)]

@@ -81,6 +81,41 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+/// Pipelines the driver's compiler is making right now (not loads from the
+/// library), and when the last of them ended (`host::now_ms`): the panel's
+/// banner says "compiling" only for these, "loading" for the rest of the
+/// queue.
+static COMPILING: AtomicU64 = AtomicU64::new(0);
+static COMPILED_AT: AtomicU64 = AtomicU64::new(0);
+/// How long after a compile ends the banner still says "compiling", so
+/// that it does not flicker between compiles that come one after another.
+const COMPILING_HOLD_MS: u64 = 2000;
+
+/// Whether the driver's compiler made a pipeline now or in the last
+/// [`COMPILING_HOLD_MS`].
+pub(crate) fn compiling() -> bool {
+    if COMPILING.load(Ordering::Relaxed) > 0 {
+        return true;
+    }
+    let at = COMPILED_AT.load(Ordering::Relaxed);
+    at != 0 && crate::host::now_ms() < at.saturating_add(COMPILING_HOLD_MS)
+}
+
+/// `create`, counted in [`COMPILING`] while it runs.
+fn compile(
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    struct Counted;
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            COMPILED_AT.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+            COMPILING.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    COMPILING.fetch_add(1, Ordering::Relaxed);
+    let _counted = Counted;
+    create()
+}
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -541,7 +576,7 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let create = || {
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
-        create()
+        compile(create)
     };
     let wide = HSTRING::from(name);
     let Some(library) = library() else {

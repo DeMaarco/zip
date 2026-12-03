@@ -942,8 +942,11 @@ struct Snapshot {
     sys_ram_total_gb: f64,
     sys_commit_gb: f64,
     history_ms: Vec<f32>,
-    /// Pipelines still compiling in the background.
+    /// Pipelines still queued in the background (loaded or compiled).
     compiling: u64,
+    /// Whether the driver's compiler is making some of them
+    /// (`pipeline::compiling`): else they only load from the library.
+    compiling_live: bool,
     more: Details,
 }
 
@@ -1392,7 +1395,8 @@ fn bottleneck(s: &Snapshot) -> (&'static str, String, [u8; 3]) {
     if s.sys_ram_total_gb > 0.0 && s.sys_ram_used_gb / s.sys_ram_total_gb >= 0.92 {
         return ("RAM", format!("{:.1}/{:.1} GB - CLOSE OTHER APPS", s.sys_ram_used_gb, s.sys_ram_total_gb), BAD);
     }
-    if s.compiling > 0 {
+    // (Pipelines loaded from the library are not what holds the frame back.)
+    if s.compiling > 0 && s.compiling_live {
         return ("SHADERS", format!("{} PIPELINES COMPILING - RUN WARM", s.compiling), WARN);
     }
     let top_core = s.cores_pct.iter().copied().fold(0.0f32, f32::max);
@@ -1411,20 +1415,32 @@ fn bottleneck(s: &Snapshot) -> (&'static str, String, [u8; 3]) {
     ("SYNC", format!("GPU {}% CPU {:.0}% - WAITING ON EMULATION", s.gpu_pct, s.cpu_pct), MUTED)
 }
 
-/// Paints the automatic shader-compilation status banner shown while pipelines
-/// are actively being compiled in the background (`crate::pipeline::making() > 0`).
-fn paint_compile_banner(remaining: u64, peak: u64, scale: u32) -> Option<Canvas> {
+/// Paints the automatic pipeline status banner shown while host pipelines
+/// are queued in the background (`crate::pipeline::making() > 0`): red
+/// "compiling" while the driver's compiler makes some of them
+/// (`crate::pipeline::compiling()`), blue "loading" while they only come
+/// out of the pipeline library made by earlier runs and the preload.
+fn paint_compile_banner(remaining: u64, peak: u64, compiling: bool, scale: u32) -> Option<Canvas> {
     let mut c = Canvas::new(BANNER_W, BANNER_H, scale, BG)?;
-    let title = format!("COMPILING SHADERS: {remaining} LEFT");
-    c.text(14.0, 22.0, 20.0, RED, &trunc(&title, 37));
-    c.text(14.0, 36.0, SMALL, MUTED, "PLEASE WAIT - FPS AND LIGHTING SETTLE ONCE DONE");
+    let (title, note, colour, edge) = if compiling {
+        (
+            format!("COMPILING SHADERS: {remaining} LEFT"),
+            "PLEASE WAIT - FPS AND LIGHTING SETTLE ONCE DONE",
+            RED,
+            RED_DARK,
+        )
+    } else {
+        (format!("LOADING PIPELINES: {remaining} LEFT"), "FROM THE CACHE - NOTHING TO COMPILE", BLUE, BAR_BG)
+    };
+    c.text(14.0, 22.0, 20.0, colour, &trunc(&title, 37));
+    c.text(14.0, 36.0, SMALL, MUTED, note);
     let (bx, by, bw, bh) = (14.0f32, 42.0f32, BANNER_W as f32 - 28.0, 6.0f32);
     c.round([bx, by, bw, bh], bh / 2.0, BAR_BG, 0xff);
     let total = peak.max(remaining).max(1);
     let done = total.saturating_sub(remaining);
     let fill = ((done as f64 / total as f64) * f64::from(bw)).round() as f32;
-    c.round([bx, by, fill.clamp(8.0, bw), bh], bh / 2.0, RED, 0xff);
-    c.border(0.0, 0.0, BANNER_W as f32, BANNER_H as f32, RED_DARK);
+    c.round([bx, by, fill.clamp(8.0, bw), bh], bh / 2.0, colour, 0xff);
+    c.border(0.0, 0.0, BANNER_W as f32, BANNER_H as f32, edge);
     Some(c)
 }
 
@@ -1622,6 +1638,8 @@ pub(super) struct Panel {
     compile_since: Instant,
     compile_zero_since: Option<Instant>,
     compile_changed: bool,
+    /// The banner says "compiling" (else "loading"): `pipeline::compiling`.
+    compile_live: bool,
     banner: Option<Buffers>,
     banner_failed: bool,
 }
@@ -1653,6 +1671,7 @@ impl Panel {
             compile_since: now,
             compile_zero_since: None,
             compile_changed: false,
+            compile_live: false,
             banner: None,
             banner_failed: false,
         }
@@ -1677,6 +1696,12 @@ impl Panel {
             {
                 self.compile_making = making;
                 self.compile_since = now;
+                self.compile_changed = true;
+            }
+            // (`compiling` holds for a while after each compile: no flicker.)
+            let live = crate::pipeline::compiling();
+            if live != self.compile_live {
+                self.compile_live = live;
                 self.compile_changed = true;
             }
         } else if self.compile_making != 0 {
@@ -1819,6 +1844,7 @@ impl Panel {
             vram_bvh_gb: gib(bvh_bytes),
             vram_other: other,
             compiling: crate::pipeline::making(),
+            compiling_live: crate::pipeline::compiling(),
             cpu_name: cpu_name().to_owned(),
             ram_name: ram_name().to_owned(),
             cpu_pct: self.cpu.total_pct,
@@ -1890,7 +1916,7 @@ impl Panel {
             }
             if let Some(banner) = &mut self.banner {
                 if std::mem::take(&mut self.compile_changed)
-                    && let Some(picture) = paint_compile_banner(self.compile_making, self.compile_peak, scale)
+                    && let Some(picture) = paint_compile_banner(self.compile_making, self.compile_peak, self.compile_live, scale)
                 {
                     banner.write_canvas(&picture);
                 }
@@ -1974,6 +2000,7 @@ mod tests {
         sys_commit_gb: 48.0,
         history_ms: vec![28.0, 31.0, 85.0, 32.0],
         compiling: 0,
+        compiling_live: false,
         more: Details {
             memory: stats::Memory {
                 working: 14 << 30,
@@ -2060,8 +2087,11 @@ mod tests {
         (cpu.gpu_pct, cpu.cpu_pct, cpu.cores_pct, cpu.sys_ram_used_gb, cpu.sys_ram_total_gb) =
             (60, 85.0, vec![80.0; 12], 24.7, 31.1);
         assert_eq!(bottleneck(&cpu).0, "CPU");
-        s.compiling = 12;
+        (s.compiling, s.compiling_live) = (12, true);
         assert_eq!(bottleneck(&s).0, "SHADERS");
+        // Only loaded from the library: not the limit.
+        s.compiling_live = false;
+        assert_ne!(bottleneck(&s).0, "SHADERS");
         s.compiling = 0;
         s.gpu_pct = 40;
         assert_eq!(bottleneck(&s).0, "CPU 1 THREAD");
@@ -2149,8 +2179,10 @@ mod tests {
             (many.cores_pct, many.history_ms) = (Vec::new(), Vec::new());
             assert!(paint_hud(&many, scale, false).is_some());
         }
-        assert!(paint_compile_banner(u64::MAX, 0, 2).is_some());
-        assert!(paint_compile_banner(0, 0, 1).is_some());
+        for compiling in [true, false] {
+            assert!(paint_compile_banner(u64::MAX, 0, compiling, 2).is_some());
+            assert!(paint_compile_banner(0, 0, compiling, 1).is_some());
+        }
     }
 
     /// Parts of any size make a bar.
@@ -2205,7 +2237,8 @@ mod tests {
             ("panel-detailed", paint_hud(&busy, 1, true)),
             ("panel-detailed-2x", paint_hud(&busy, 2, true)),
             ("panel-calm", paint_hud(&calm, 1, false)),
-            ("banner", paint_compile_banner(120, 400, 1)),
+            ("banner", paint_compile_banner(120, 400, true, 1)),
+            ("banner-loading", paint_compile_banner(120, 400, false, 1)),
         ] {
             let canvas = canvas.unwrap();
             let file = std::fs::File::create(folder.join(format!("{name}.png"))).unwrap();
@@ -2301,7 +2334,7 @@ mod tests {
 
     #[test]
     fn shader_compile_banner_paints_and_avoids_hud_overlap() {
-        let canvas = paint_compile_banner(120, 400, 1).unwrap();
+        let canvas = paint_compile_banner(120, 400, true, 1).unwrap();
         let pitch = (BANNER_W * 4).next_multiple_of(256) as usize;
         let packed = canvas.pack(DXGI_FORMAT_R8G8B8A8_UNORM, pitch);
         assert_eq!(packed.len(), pitch * BANNER_H as usize);

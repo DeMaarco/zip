@@ -24,7 +24,8 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 21] = [
+const MANAGED_VARS: [&str; 22] = [
+    "ZIP_PIPELINE_BOOK",
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
@@ -1176,6 +1177,10 @@ impl Launcher {
             ));
         }
         env.push(("ZIP_LOG", s.log_level.value().to_owned()));
+        // Every pipeline the title creates is written down in the cache, so
+        // that the next "Precargar" (`zip warm`) has them to make: without
+        // the book `warm` finds none and the run compiles them in play.
+        env.push(("ZIP_PIPELINE_BOOK", "1".to_owned()));
         if s.stats_panel {
             env.push(("ZIP_PANEL", "1".to_owned()));
         }
@@ -1808,6 +1813,7 @@ mod tests {
             [
                 ("ZIP_OUTPUT", "2560x1440".to_owned()),
                 ("ZIP_LOG", "info".to_owned()),
+                ("ZIP_PIPELINE_BOOK", "1".to_owned()),
                 ("ZIP_PANEL", "1".to_owned()),
             ]
         );
@@ -1822,6 +1828,7 @@ mod tests {
                 ("ZIP_OUTPUT", "2560x1440".to_owned()),
                 ("ZIP_FFX_SCALE", FFX_QUALITY_SCALE.to_owned()),
                 ("ZIP_LOG", "info".to_owned()),
+                ("ZIP_PIPELINE_BOOK", "1".to_owned()),
                 ("ZIP_PANEL", "1".to_owned()),
             ]
         );
@@ -2000,6 +2007,7 @@ mod tests {
                 ("ZIP_UPSCALER", "7".to_owned()),
                 ("ZIP_OUTPUT", "1920x1080".to_owned()),
                 ("ZIP_LOG", "info".to_owned()),
+                ("ZIP_PIPELINE_BOOK", "1".to_owned()),
                 ("ZIP_PANEL", "1".to_owned()),
             ]
         );
@@ -2233,7 +2241,14 @@ mod tests {
     #[test]
     fn the_new_options_change_nothing_by_default() {
         let l = launcher(Settings { run_log: false, ..Settings::default() });
-        assert_eq!(l.run_env(), [("ZIP_LOG", "info".to_owned()), ("ZIP_PANEL", "1".to_owned())]);
+        assert_eq!(
+            l.run_env(),
+            [
+                ("ZIP_LOG", "info".to_owned()),
+                ("ZIP_PIPELINE_BOOK", "1".to_owned()),
+                ("ZIP_PANEL", "1".to_owned()),
+            ]
+        );
     }
 
     #[test]
