@@ -353,12 +353,17 @@ fn outcomes(dumps: &[(String, Dump)]) -> Vec<Option<String>> {
 }
 
 /// The report of the dump in `dir`, and how many files were not dumps.
-/// Where the outcome of each 0x218 description is kept between calls, beside
-/// the dump: a line per file, its name, a tab, [`as_compute`]'s answer.
-const OUTCOMES: &str = "outcomes.txt";
+/// Where the outcome of each 0x218 description is kept between calls: a file
+/// beside the dump's folder (a run that dumps makes the folder anew), a line
+/// per file of the dump, its name, a tab, [`as_compute`]'s answer.
+fn outcomes_file(dir: &Path) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push("-outcomes.txt");
+    dir.with_file_name(name)
+}
 
 fn saved_outcomes(dir: &Path) -> BTreeMap<String, String> {
-    std::fs::read_to_string(dir.join(OUTCOMES))
+    std::fs::read_to_string(outcomes_file(dir))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.split_once('\t'))
@@ -372,6 +377,8 @@ fn saved_outcomes(dir: &Path) -> BTreeMap<String, String> {
 /// it is for in seconds, where all of them take minutes.
 fn summary(dir: &Path, only: Option<&str>) -> Result<(String, usize)> {
     let mut saved = saved_outcomes(dir);
+    // Nothing kept to choose by: all of them, which also keeps their outcomes.
+    let only = only.filter(|_| !saved.is_empty());
     let mut dumps = Vec::new();
     let mut other = 0;
     let entries = std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
@@ -400,7 +407,7 @@ fn summary(dir: &Path, only: Option<&str>) -> Result<(String, usize)> {
     }
     let text: String = saved.iter().map(|(name, outcome)| format!("{name}\t{outcome}\n")).collect();
     // (Not kept: the next call translates them all again.)
-    let _ = std::fs::write(dir.join(OUTCOMES), text);
+    let _ = std::fs::write(outcomes_file(dir), text);
     let mut out = String::new();
     for (slot, s) in &slots {
         s.report(*slot, &mut out);
@@ -415,7 +422,9 @@ fn show(dir: &Path, what: &str) -> Result<()> {
     // By the outcomes kept from the last report, where there are any: only
     // the programs that had `what` then are translated again.
     let saved = saved_outcomes(dir);
-    let mut least: Option<(String, Dump, usize)> = None;
+    // The candidates by the length of their code, and the first of them that
+    // still has `what`: the short ones are translated in no time.
+    let mut candidates: Vec<(usize, String, Dump)> = Vec::new();
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -425,12 +434,17 @@ fn show(dir: &Path, what: &str) -> Result<()> {
         let Some(d) = std::fs::read(&path).ok().as_deref().and_then(parse) else {
             continue;
         };
-        let code = d.parts.iter().find(|(w, _)| *w == 5).map_or(usize::MAX, |(_, b)| b.len());
-        if d.slot != 0x218 || least.as_ref().is_some_and(|l| l.2 <= code) || !as_compute(&d.parts, &d.root).contains(what) {
+        if d.slot != 0x218 {
             continue;
         }
-        least = Some((path.display().to_string(), d, code));
+        let code = d.parts.iter().find(|(w, _)| *w == 5).map_or(usize::MAX, |(_, b)| b.len());
+        candidates.push((code, path.display().to_string(), d));
     }
+    candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let least = candidates
+        .into_iter()
+        .find(|(_, _, d)| as_compute(&d.parts, &d.root).contains(what))
+        .map(|(code, name, d)| (name, d, code));
     let Some((name, d, _)) = least else {
         println!("no 0x218 description there whose outcome has {what:?} in it");
         return Ok(());

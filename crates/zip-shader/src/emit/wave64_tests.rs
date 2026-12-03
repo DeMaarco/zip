@@ -1622,3 +1622,46 @@ fn console_threads_of_multidimensional_groups_are_one_each() {
     }
     eprintln!("ran on the hardware device: {ran:#?}");
 }
+
+/// A table the console compiler appends to the code and reads per lane through a buffer
+/// descriptor it builds around `s_getpc_b64` (a raw one: 24 bytes of records, out-of-range
+/// select 3), as the title's 0x218 compute programs do (`buffer_load_dword v26, v25,
+/// s[48:51], 0 offen` on a 512-byte table): each lane reads table[lane & 7], and the two
+/// dwords past the records read 0. Before, the program was refused ("a descriptor built
+/// around a table in the code").
+#[test]
+fn a_buffer_built_around_a_table_in_the_code_is_read_per_lane() {
+    const TABLE: [u32; 8] = [11, 22, 33, 44, 55, 66, 77, 88];
+    let body = |offset: u32| {
+        vec![
+            0xBE8C_1F00, // s_getpc_b64 s[12:13]
+            0x800C_FF0C,
+            offset, // s_add_u32 s12, s12, the way to the table
+            0xB00E_0018, // s_movk_i32 s14, 24 (records, in bytes)
+            0xBE8F_03FF,
+            0x3101_6FAC, // s_mov_b32 s15, 0x31016fac
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x3602_02FF,
+            0x0000_001C, // v_and_b32 v1, 0x1c, v1
+            0xE030_1000,
+            0x8003_0201, // buffer_load_dword v2, v1, s[12:15], 0 offen
+            0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 2 << 8 | 3, // buffer_store_dword v2, v3, s[8:11], 0 offen
+        ]
+    };
+    // The prefix `native_of` puts first is 3 dwords: the `s_getpc_b64` value is the byte of
+    // the `s_add_u32` after it (dword 4), the table follows the body and `s_endpgm`.
+    let len = body(0).len() as u32;
+    let mut native = native_of(&body(4 * (3 + len + 1) - 4 * 4), false, 32);
+    native.code.extend(TABLE.iter().flat_map(|w| w.to_le_bytes()));
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lowered");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let Some(out) = whole_uav(&shader, [0, 0], 32) else { return };
+    let want: Vec<u32> = (0..32).map(|t| if t & 7 < 6 { TABLE[t & 7] } else { 0 }).collect();
+    assert_eq!(out, want);
+}

@@ -98,7 +98,11 @@ impl Hasher for Fx {
 }
 
 const TERMINAL: u32 = u32::MAX;
-const MAX_NODES: usize = 1 << 21;
+/// The most nodes the lane conditions of one program may take before it is refused
+/// ("lane conditions too large"). Four times what it was: 60 of the 62 compute
+/// programs a title hands over as parts that stopped there fit, at some minutes of
+/// translation each and about a hundred megabytes while it lasts.
+const MAX_NODES: usize = 1 << 23;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -925,7 +929,32 @@ impl<'a> Lanes<'a> {
             None => {
                 let (lo, hi) = (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied());
                 let def = |d: Option<(usize, usize)>| d.map(|(b, i)| &p.blocks[b].insts[i]);
+                // A constant given to each half by itself (`s_mov_b32 exec_lo, lit` then
+                // `s_mov_b32 exec_hi, lit`: every eighth lane of a wave64 program, say).
+                let half = |d: Option<(usize, usize)>| {
+                    let inst = def(d)?;
+                    let Fields::Sop { src, .. } = &inst.fields else {
+                        return None;
+                    };
+                    (inst.name() == "s_mov_b32").then_some(())?;
+                    match src.first()? {
+                        Operand::Literal(x) => Some(u64::from(*x)),
+                        Operand::Const(c @ 128..=192) => Some(u64::from(*c) - 128),
+                        Operand::Const(c @ 193..=208) => Some(u64::from((192 - i32::from(*c)) as u32)),
+                        _ => None,
+                    }
+                };
+                let halves = if p.wave64 && lo != hi {
+                    half(lo).zip(half(hi)).map(|(a, b)| a | b << 32)
+                } else {
+                    None
+                };
                 let m = match (lo, hi) {
+                    _ if halves.is_some() => halves.map(|lanes| match lanes {
+                        0 => Bool::FALSE,
+                        u64::MAX => Bool::TRUE,
+                        _ => self.b.atom(Atom::Constant(lanes), 0),
+                    }),
                     (Some(at), Some(hi)) if at == hi => def(lo)
                         .and_then(|i| self.sop(i))
                         .and_then(|r| r.dst)
@@ -1080,6 +1109,43 @@ impl<'a> Lanes<'a> {
         let Fields::Sop { dst, src, .. } = &inst.fields else {
             return None;
         };
+        // A constant lane set an instruction builds: so many lanes from a lane on
+        // (`s_bfm`: the wave's last lane, its upper half), or each bit of a pattern for
+        // two lanes (`s_bitreplicate_b64_b32`: every other row).
+        let wave64 = self.p.wave64;
+        let k = |o: Option<&Operand>| match o {
+            Some(&Operand::Const(c @ 128..=192)) => Some(u64::from(c) - 128),
+            Some(&Operand::Literal(x)) => Some(u64::from(x)),
+            _ => None,
+        };
+        let built = match (inst.name(), wave64) {
+            ("s_bfm_b64", true) => k(src.first()).zip(k(src.get(1))).map(|(n, at)| ((1u64 << (n & 63)) - 1) << (at & 63)),
+            ("s_bfm_b32", false) => k(src.first()).zip(k(src.get(1))).map(|(n, at)| (((1u64 << (n & 31)) - 1) << (at & 31)) & 0xFFFF_FFFF),
+            ("s_bitreplicate_b64_b32", true) => k(src.first()).map(|pattern| {
+                (0..32).filter(|b| pattern >> b & 1 != 0).fold(0u64, |lanes, b| lanes | 0b11 << (2 * b))
+            }),
+            _ => None,
+        };
+        if let Some(lanes) = built {
+            let all = u64::MAX >> (32 * u8::from(!wave64));
+            let m = match lanes {
+                0 => Bool::FALSE,
+                _ if lanes == all => Bool::TRUE,
+                _ => self.b.atom(Atom::Constant(lanes), 0),
+            };
+            let to = |l: &Self, code: u8| l.key(|r| inst.write(r), code);
+            let dst = match dst {
+                Some(Operand::Scalar { code, .. }) if *code != NULL && *code != EXEC => to(self, *code),
+                _ => None,
+            };
+            let exec = to(self, EXEC).filter(|_| inst.write(Reg::S(EXEC)).is_some());
+            return Some(SopMasks {
+                dst: dst.map(|d| (d, m)),
+                exec: exec.map(|e| (e, m)),
+                derived: exec.is_some(),
+                scc: None,
+            });
+        }
         let width = if self.p.wave64 { "_b64" } else { "_b32" };
         let op = inst.name().strip_prefix("s_")?.strip_suffix(width)?;
         let dst = match dst {
@@ -1219,7 +1285,36 @@ impl<'a> Lanes<'a> {
     fn step(&mut self, inst: &Inst, exec: Option<Bool>) {
         let name = inst.name();
         match &inst.fields {
-            Fields::Sop { src, .. } => {
+            Fields::Sop { dst, src, .. } => {
+                // In a wave32 program a 64-bit move copies two registers that have
+                // nothing to do with each other (the compiler's own, and what an
+                // exchange of two pairs becomes, `ir::unswap`): a lane mask in
+                // either goes with its dword.
+                if !self.p.wave64
+                    && name == "s_mov_b64"
+                    && let (Some(Operand::Scalar { code: to, .. }), Some(&Operand::Scalar { code: from, .. })) =
+                        (dst, src.first())
+                    && from != NULL
+                    && from != EXEC
+                    && *to != EXEC
+                {
+                    for k in 0..2u8 {
+                        let (Some(s), Some(d)) = (inst.read(Reg::S(from + k)), inst.write(Reg::S(to + k)))
+                        else {
+                            continue;
+                        };
+                        let key = (s, s);
+                        let held = self.masks.contains_key(&key)
+                            || self.phis.contains_key(&s) && self.mask(key).1;
+                        if held {
+                            let m = self.mask(key).0;
+                            self.masks.insert((d, d), m);
+                            if self.active.contains(&s) {
+                                self.active.insert(d);
+                            }
+                        }
+                    }
+                }
                 let mut takes_mask = false;
                 for s in src {
                     if let Operand::Scalar { code, .. } = *s

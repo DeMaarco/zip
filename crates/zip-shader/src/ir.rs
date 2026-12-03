@@ -152,7 +152,10 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let parked = unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs);
+    let mut parked = unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs);
+    let swapped = unswap(&mut list, &leaders, &parked, wave64, lanes, vgprs);
+    parked.extend(swapped);
+    parked.sort_unstable();
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -621,6 +624,176 @@ fn unspill(
             }
             None => put(list, i, gfx10::Encoding::Sopp, 0, NOP),
         }
+    }
+    moves.sort_unstable();
+    moves
+}
+
+/// Two scalar registers exchanged by three exclusive ors, as scalar moves.
+///
+/// With no register to spare the console compiler exchanges two with
+/// `s_xor a, a, b`, `s_xor b, a, b`, `s_xor a, a, b` (32 or 64 bits), other
+/// instructions between them. One of the two may hold a lane mask and the
+/// other a number, or a descriptor's dwords: what the first exclusive or
+/// leaves is then nothing any later stage can take, where the exchange
+/// itself is only two copies. The three become `s_mov t, a`, `s_mov a, b`,
+/// `s_mov b, t` through a register code the program does not use (from
+/// [`PARKED`] up, past those [`unspill`] took), where nothing between them
+/// reads or writes the two registers and nothing reads the SCC they set.
+/// Returns the moves (index in `list`, destination code, source code) for
+/// `build` to put the codes into the decoded fields, as [`unspill`]'s.
+fn unswap(
+    list: &mut [gfx10::Instruction],
+    leaders: &[usize],
+    parked: &[(usize, u8, u8)],
+    wave64: bool,
+    lanes: u8,
+    vgprs: u16,
+) -> Vec<(usize, u8, u8)> {
+    /// `s_xor_b32` / `s_xor_b64 dst, x, y` of scalar registers: (64 bits, dst, x, y).
+    fn xor(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u8)> {
+        let wide = match inst.name()? {
+            "s_xor_b32" => false,
+            "s_xor_b64" => true,
+            _ => return None,
+        };
+        let Fields::Sop { dst: Some(Operand::Scalar { code: dst, .. }), src, .. } = fields else {
+            return None;
+        };
+        let [Operand::Scalar { code: x, .. }, Operand::Scalar { code: y, .. }] = src[..] else {
+            return None;
+        };
+        // SGPRs and VCC: not EXEC (a write of it is more than a copy), nor
+        // the trap temporaries, which `unspill` hands out.
+        let plain = |c: u8| c <= 105 - u8::from(wide) || c == VCC || (!wide && c == VCC + 1);
+        (plain(*dst) && plain(x) && plain(y)).then_some((wide, *dst, x, y))
+    }
+    // Per instruction: the scalar codes it reads or writes, and whether it
+    // reads or writes SCC.
+    let mut touched: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let mut scc: Vec<(bool, bool)> = Vec::with_capacity(list.len());
+    let mut xors = Vec::with_capacity(list.len());
+    let mut used = [false; 256];
+    for (i, inst) in list.iter().enumerate() {
+        let Some(name) = inst.name() else { return Vec::new() };
+        let fields = inst.fields(wave64);
+        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+            return Vec::new();
+        };
+        let mut codes = Vec::new();
+        let mut flags = (false, false);
+        if let Some((reads, writes)) = effects {
+            for &reg in &reads {
+                match reg {
+                    Reg::S(c) => codes.push(c),
+                    Reg::Scc => flags.0 = true,
+                    Reg::V(_) => {}
+                }
+            }
+            for &reg in &writes {
+                match reg {
+                    Reg::S(c) => codes.push(c),
+                    Reg::Scc => flags.1 = true,
+                    Reg::V(_) => {}
+                }
+            }
+        }
+        // A move `unspill` made: its real codes (the word holds a stand-in
+        // for one from `PARKED` up).
+        if let Ok(k) = parked.binary_search_by_key(&i, |m| m.0) {
+            let pair = u8::from(name == "s_mov_b64");
+            for c in [parked[k].1, parked[k].2] {
+                codes.extend([c, c.saturating_add(pair)]);
+            }
+        }
+        for &c in &codes {
+            used[usize::from(c)] = true;
+        }
+        xors.push(xor(inst, &fields));
+        touched.push(codes);
+        scc.push(flags);
+    }
+    let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
+    let overlaps = |i: usize, wide: bool, a: u8, b: u8| {
+        let n = 1 + u8::from(wide);
+        touched[i].iter().any(|&c| (a..a + n).contains(&c) || (b..b + n).contains(&c))
+    };
+    // The next exclusive or of the two that writes `dst`, in the block, with
+    // nothing on the way that touches them or reads SCC.
+    let next = |from: usize, wide: bool, a: u8, b: u8, dst: u8| -> Option<usize> {
+        let mut j = from + 1;
+        while j < list.len() && !leader(j) {
+            if let Some((w, d, x, y)) = xors[j]
+                && w == wide
+                && d == dst
+                && ((x, y) == (a, b) || (x, y) == (b, a))
+            {
+                return Some(j);
+            }
+            if overlaps(j, wide, a, b) || scc[j].0 {
+                return None;
+            }
+            j += 1;
+        }
+        None
+    };
+    // Spare codes for the register in between, and until where each is taken.
+    let mut busy = [0usize; 256];
+    let mut taken = vec![false; list.len()];
+    let mut edits: Vec<(usize, bool, u8, u8)> = Vec::new();
+    for i in 0..list.len() {
+        if taken[i] {
+            continue;
+        }
+        let Some((wide, a, x, y)) = xors[i] else { continue };
+        let b = if x == a { y } else if y == a { x } else { continue };
+        let n = 1 + u8::from(wide);
+        // Two different registers that do not overlap.
+        if a.abs_diff(b) < n {
+            continue;
+        }
+        let Some(j) = next(i, wide, a, b, b) else { continue };
+        let Some(k) = next(j, wide, a, b, a) else { continue };
+        if taken[j] || taken[k] {
+            continue;
+        }
+        // The SCC of the last one must not be read: up to the next
+        // instruction that sets it, or the block's end (no conditional
+        // branch on it there).
+        let mut e = k + 1;
+        let mut read = false;
+        while e < list.len() && !leader(e) {
+            if scc[e].0 {
+                read = true;
+                break;
+            }
+            if scc[e].1 {
+                break;
+            }
+            e += 1;
+        }
+        let at_end = e >= list.len() || leader(e);
+        if read || (at_end && list[e - 1].name().is_some_and(|n| n.starts_with("s_cbranch_scc"))) {
+            continue;
+        }
+        let spare = (usize::from(PARKED)..254).rev().find(|&c| {
+            (0..usize::from(n)).all(|d| !used[c + d] && busy[c + d] <= i)
+        });
+        // No spare code: the exchange stays as it is.
+        let Some(t) = spare else { continue };
+        for d in 0..usize::from(n) {
+            busy[t + d] = k + 1;
+        }
+        let t = t as u8;
+        edits.extend([(i, wide, t, a), (j, wide, a, b), (k, wide, b, t)]);
+        (taken[i], taken[j], taken[k]) = (true, true, true);
+    }
+    let field = |code: u8| if code < PARKED { u32::from(code) } else { 0 };
+    let mut moves = Vec::with_capacity(edits.len());
+    for (i, wide, dst, src) in edits {
+        let word = 0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src);
+        list[i] = gfx10::Instruction::new(list[i].offset, gfx10::Encoding::Sop1, 3 + u16::from(wide), vec![word]);
+        moves.push((i, dst, src));
     }
     moves.sort_unstable();
     moves

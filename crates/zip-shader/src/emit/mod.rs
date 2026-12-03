@@ -423,7 +423,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
-            lower::with_mask_ops_on_numbers(|| translate_plain(container))
+            lower::with_masks_elsewhere(|| translate_plain(container))
         }
         other => other,
     }
@@ -574,7 +574,7 @@ fn emit_pruned_with_retries(
             lower::with_first_half_pairs(run)
         }
         Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
-            lower::with_mask_ops_on_numbers(run)
+            lower::with_masks_elsewhere(run)
         }
         other => other,
     }
@@ -623,7 +623,7 @@ pub fn emit_with_retries(
             lower::with_first_half_pairs(|| emit(c, native, p, st, io, res))
         }
         Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
-            lower::with_mask_ops_on_numbers(|| emit(c, native, p, st, io, res))
+            lower::with_masks_elsewhere(|| emit(c, native, p, st, io, res))
         }
         other => other,
     }

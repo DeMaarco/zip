@@ -177,9 +177,36 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
             i += 1;
             continue;
         };
+        // The section ends where EXEC is given back: from the register it was saved
+        // in, or from any other (the compiler goes straight to an EXEC it saved
+        // further out when the lanes between have nothing left to do). A constant
+        // lane set is a step of the section.
         let end = (i + 1..insts.len()).find(|&j| {
             insts[j].write(Reg::S(EXEC)).is_some()
-                && insts[j].read(Reg::S(saved_code(inst))) == Some(saved)
+                && (insts[j].read(Reg::S(saved_code(inst))) == Some(saved)
+                    || insts[j].name().starts_with("s_mov_b")
+                        && matches!(&insts[j].fields, Fields::Sop { src, .. }
+                            if matches!(src.first(), Some(Operand::Scalar { code, .. }) if *code != NULL)))
+        });
+        // Or EXEC is never given back: the compiler goes on with a constant lane set
+        // (`s_mov_b32 exec_lo, 1`, the first lane, which then takes the reduction's
+        // result with `v_readlane_b32` and adds it to a shared counter). The section
+        // ends at that write, where a lane read of a VGPR it wrote follows.
+        let end = end.or_else(|| {
+            (i + 1..insts.len()).rev().find(|&j| {
+                let lane_set = insts[j].write(Reg::S(EXEC)).is_some()
+                    && (insts[j].name().starts_with("s_mov_b") && constant(&insts[j]).is_some()
+                        || built(&insts[j]).is_some());
+                lane_set
+                    && insts[j + 1..].iter().any(|later| {
+                        later.name() == "v_readlane_b32"
+                            && matches!(&later.fields, Fields::Valu(v)
+                                if matches!(v.src.first(), Some(Operand::Vector { reg, .. })
+                                    if later.read(Reg::V(*reg)).is_some_and(|x| {
+                                        insts[i + 1..j].iter().any(|w| w.writes.iter().any(|w| w.1 == x))
+                                    })))
+                    })
+            })
         });
         let Some(end) = end else {
             break;
@@ -317,14 +344,15 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
         if inst.write(Reg::S(EXEC)).is_some() {
             // Constant lane sets (prefix sums); anything else ends what
             // the simulation can follow.
-            let lo = name
-                .starts_with("s_mov_b")
-                .then(|| constant(inst))
-                .flatten();
-            let Some(k) = lo else {
+            let lo = if name.starts_with("s_mov_b") {
+                constant(inst).map(|k| (k, name == "s_mov_b64"))
+            } else {
+                built(inst)
+            };
+            let Some((k, whole)) = lo else {
                 return (vec, uni);
             };
-            exec = (if name == "s_mov_b64" {
+            exec = (if whole {
                 k
             } else {
                 (exec & !0xFFFF_FFFF) | (k & 0xFFFF_FFFF)
@@ -694,6 +722,40 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
         vec.insert(dst, merged);
     }
     (vec, uni)
+}
+
+/// A constant lane set EXEC is given by an instruction that builds one, and whether it
+/// is all 64 bits of it: `s_bfm` (so many lanes from a lane on: the upper half of the
+/// wave for a prefix sum's last step) and `s_bitreplicate_b64_b32` (each bit of a
+/// 32-bit pattern for two lanes: every other row of 16).
+fn built(inst: &Inst) -> Option<(u64, bool)> {
+    let Fields::Sop { src, .. } = &inst.fields else {
+        return None;
+    };
+    let k = |o: &Operand| match *o {
+        Operand::Const(c @ 128..=192) => crate::resource::inline(c),
+        Operand::Literal(x) => Some(x),
+        _ => None,
+    };
+    match inst.name() {
+        "s_bfm_b64" => {
+            let (n, at) = (k(src.first()?)? & 63, k(src.get(1)?)? & 63);
+            Some((((1u64 << n) - 1) << at, true))
+        }
+        "s_bfm_b32" => {
+            let (n, at) = (k(src.first()?)? & 31, k(src.get(1)?)? & 31);
+            Some((u64::from(((1u32 << n) - 1) << at), false))
+        }
+        "s_bitreplicate_b64_b32" => {
+            let pattern = k(src.first()?)?;
+            let mut lanes = 0u64;
+            for bit in (0..32).filter(|b| pattern >> b & 1 != 0) {
+                lanes |= 0b11 << (2 * bit);
+            }
+            Some((lanes, true))
+        }
+        _ => None,
+    }
 }
 
 fn constant(inst: &Inst) -> Option<u64> {

@@ -3159,6 +3159,10 @@ fn scalar_cases() -> Vec<Case> {
         ("s_bfm_b32", |a, b| {
             (((1u32 << (a & 31)).wrapping_sub(1)) << (b & 31), false)
         }),
+        ("s_absdiff_i32", |a, b| {
+            let r = (a as i32).wrapping_sub(b as i32).wrapping_abs() as u32;
+            (r, r != 0)
+        }),
         ("s_pack_ll_b32_b16", |a, b| (a & 0xFFFF | b << 16, false)),
         ("s_pack_lh_b32_b16", |a, b| (a & 0xFFFF | b & 0xFFFF_0000, false)),
         ("s_pack_hh_b32_b16", |a, b| (a >> 16 | b & 0xFFFF_0000, false)),
