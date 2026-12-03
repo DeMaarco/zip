@@ -181,7 +181,19 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         // in, or from any other (the compiler goes straight to an EXEC it saved
         // further out when the lanes between have nothing left to do). A constant
         // lane set is a step of the section.
-        let end = (i + 1..insts.len()).find(|&j| {
+        // Not past where the next section begins: a block holds several, and the
+        // EXEC a later one gives back (`s_mov_b32 exec_lo, s14`, s14 saved after this
+        // one's constant lane set) is not this one's end.
+        let starts = |inst: &Inst| {
+            let all = match inst.name() {
+                "s_or_saveexec_b64" | "s_or_saveexec_b32" => Operand::Const(193),
+                "s_nand_saveexec_b64" | "s_nand_saveexec_b32" => Operand::Const(128),
+                _ => return false,
+            };
+            matches!(&inst.fields, Fields::Sop { src, .. } if src.first() == Some(&all))
+        };
+        let limit = (i + 1..insts.len()).find(|&j| starts(&insts[j])).unwrap_or(insts.len());
+        let end = (i + 1..limit).find(|&j| {
             insts[j].write(Reg::S(EXEC)).is_some()
                 && (insts[j].read(Reg::S(saved_code(inst))) == Some(saved)
                     || insts[j].name().starts_with("s_mov_b")
@@ -193,7 +205,7 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         // result with `v_readlane_b32` and adds it to a shared counter). The section
         // ends at that write, where a lane read of a VGPR it wrote follows.
         let end = end.or_else(|| {
-            (i + 1..insts.len()).rev().find(|&j| {
+            (i + 1..limit).rev().find(|&j| {
                 let lane_set = insts[j].write(Reg::S(EXEC)).is_some()
                     && (insts[j].name().starts_with("s_mov_b") && constant(&insts[j]).is_some()
                         || built(&insts[j]).is_some());
@@ -208,12 +220,25 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
                     })
             })
         });
+        // Or the block ends with every lane still running (the reduction's result is
+        // taken with `v_readlane_b32` inside the section, and the blocks after set
+        // EXEC anew): the section ends behind its last vector instruction.
+        let end = end.or_else(|| {
+            let vector = |inst: &Inst| {
+                inst.reads.iter().chain(&inst.writes).any(|&(r, _)| matches!(r, Reg::V(_)))
+            };
+            let last = (i + 1..limit).rev().find(|&j| vector(&insts[j]))?;
+            (limit == insts.len()
+                && insts[last].name() == "v_readlane_b32"
+                && !insts[last + 1..].iter().any(|later| later.write(Reg::S(EXEC)).is_some()))
+            .then_some(last + 1)
+        });
         let Some(end) = end else {
             break;
         };
         let (vec, uni) = simulate(&insts[i + 1..end], wave, saved);
         let mut reads = HashMap::new();
-        for later in insts[end + 1..].iter().filter(|i| i.name() == "v_readlane_b32") {
+        for later in insts.get(end + 1..).unwrap_or(&[]).iter().filter(|i| i.name() == "v_readlane_b32") {
             if let Fields::Valu(v) = &later.fields
                 && let (Some(Operand::Scalar { code, .. }), [Operand::Vector { reg, .. }, lane]) =
                     (v.dst, &v.src[..])

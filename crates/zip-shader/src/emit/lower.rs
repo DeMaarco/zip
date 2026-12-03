@@ -349,6 +349,9 @@ struct Lower<'a> {
     page_there: Option<V>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
+    /// A mask held as a number, brought to a block its write does not come before
+    /// ([`Self::carry`]): by the number and the DXIL block it is read in.
+    carried: HashMap<(Value, usize), V>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
@@ -2302,6 +2305,7 @@ impl<'a> Lower<'a> {
             phi_at,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
+            carried: HashMap::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
@@ -2616,6 +2620,24 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+    }
+
+    /// Whether instruction `i` only happens to sit inside the whole-wave section that
+    /// began at `start`: a scalar operation on scalars from before it (a compare the
+    /// compiler slid in, whose SCC a branch after the section takes). Nothing of the
+    /// section goes into it but scalars that are `plain` (see the caller), EXEC neither,
+    /// so it is lowered as anywhere else.
+    fn section_bystander(&self, b: usize, i: usize, start: usize, plain: &HashSet<Value>) -> bool {
+        let insts = &self.x.p.blocks[b].insts;
+        let inst = &insts[i];
+        let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+        matches!(inst.fields, Fields::Sop { .. })
+            && !inst.reads.iter().any(|&(r, v)| {
+                exec(r)
+                    || matches!(r, Reg::V(_))
+                    || !plain.contains(&v) && insts[start..i].iter().any(|w| w.writes.iter().any(|w| w.1 == v))
+            })
+            && !inst.writes.iter().any(|&(r, _)| exec(r) || matches!(r, Reg::V(_)))
     }
 
     /// An instruction inside a whole-wave section: the values that leave
@@ -3119,8 +3141,22 @@ impl<'a> Lower<'a> {
             while i < p.blocks[b].insts.len() {
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
+                    // Scalars written inside the section that hold a value as anywhere
+                    // else: a bystander's, or what the simulation gave one.
+                    let mut plain: HashSet<Value> = HashSet::new();
                     for j in i + 1..end {
-                        self.section_inst(b, j, i);
+                        if self.section_bystander(b, j, i, &plain) {
+                            self.inst(b, j)?;
+                            plain.extend(p.blocks[b].insts[j].writes.iter().map(|w| w.1));
+                        } else {
+                            self.section_inst(b, j, i);
+                            let writes = &p.blocks[b].insts[j].writes;
+                            if writes.iter().all(|w| {
+                                matches!(w.0, Reg::S(_)) && matches!(self.vals.get(&w.1), Some(Val::I32(_)))
+                            }) {
+                                plain.extend(writes.iter().map(|w| w.1));
+                            }
+                        }
                     }
                     i = end;
                     continue;
@@ -4950,6 +4986,56 @@ impl<'a> Lower<'a> {
         Ok(v)
     }
 
+    /// `bit` (made at the end of IR block `d`) where IR block `q` ends, which `d` need
+    /// not come before: the value on the ways that pass `d`, false on the others, through
+    /// joins made for it at the blocks in between. A register that holds a lane mask on
+    /// one way into a join and a number on another, the number written in a branch: the
+    /// join is asked for the number's lanes at the end of a block that branch only
+    /// sometimes leads to.
+    fn carry(&mut self, bit: V, d: usize, q: usize, dominates: &dyn Fn(usize, usize) -> bool) -> V {
+        let p = self.x.p;
+        let i1 = self.s.t.i1;
+        let mut joins: HashMap<usize, V> = HashMap::new();
+        let mut order = Vec::new();
+        let mut todo = vec![q];
+        while let Some(b) = todo.pop() {
+            let ways = p.blocks[b].preds.iter().any(|&r| self.tail[r].is_some());
+            let (true, Some(blk)) = (ways && !dominates(d, b) && !joins.contains_key(&b), self.block[b]) else {
+                continue;
+            };
+            joins.insert(b, self.s.m.phi(blk, i1));
+            order.push(b);
+            todo.extend(p.blocks[b].preds.iter().copied().filter(|&r| self.tail[r].is_some()));
+        }
+        let none = self.s.m.bool(false);
+        let at = |b: usize| if dominates(d, b) { bit } else { joins.get(&b).copied().unwrap_or(none) };
+        for &b in &order {
+            let incoming = p.blocks[b]
+                .preds
+                .iter()
+                .filter_map(|&r| {
+                    let end = self.tail[r]?;
+                    Some((at(r), self.edges.get(&(r, b)).copied().unwrap_or(end)))
+                })
+                .collect();
+            self.s.m.set_phi(joins[&b], incoming);
+        }
+        at(q)
+    }
+
+    /// Whether the scalar value `v`, read as a lane mask, is taken to hold no lane
+    /// without looking at it ([`Self::atom`]'s first arms for an opaque mask): a
+    /// descriptor's dword without a host value, or what the code computed from one.
+    fn no_lanes(&self, v: Value) -> bool {
+        let stale = |v: Value| {
+            self.stale_join(v, &mut Vec::new())
+                || matches!(self.vals.get(&v), Some(Val::Missing(w)) if *w == STALE_DWORD || *w == CONSTANTS_DWORD)
+        };
+        // (The low dword of a wave64 pair whose high one is such a dword: the two are
+        // a descriptor's, the low one with a host value, its address.)
+        stale(v) || self.pair_high(v).is_some_and(stale)
+    }
+
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
             Atom::Lane(v) => self.lane_bits.get(&v).copied().ok_or_else(|| {
@@ -4996,6 +5082,7 @@ impl<'a> Lower<'a> {
             // seen: the join is entered that way with no lane running
             // (`s_cbranch_execz`) and the mask is cut by EXEC first thing.
             // shortcut: taken for every use of such a register as a mask.
+            Atom::Opaque(v) if self.carried.contains_key(&(v, at)) => Ok(self.carried[&(v, at)]),
             Atom::Opaque(v) if self.stale_join(v, &mut Vec::new()) => Ok(self.s.m.bool(false)),
             // What the code computed from such a dword likewise (the words of a buffer's
             // descriptor it made raw, `Resources::made_raw`, left in their registers).
@@ -5015,6 +5102,7 @@ impl<'a> Lower<'a> {
             {
                 Ok(self.s.m.bool(false))
             }
+            Atom::Opaque(v) if self.no_lanes(v) => Ok(self.s.m.bool(false)),
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
             Atom::Opaque(v) if self.console_lanes => {
@@ -5500,7 +5588,9 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        if v.clamp || v.omod != 0 {
+        // (`clamp` on the unsigned add and subtract is in their lowering.)
+        let saturates = matches!(inst.name(), "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32");
+        if v.clamp && !saturates || v.omod != 0 {
             return Err("integer output modifiers");
         }
         match v.dst {
@@ -6109,6 +6199,60 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
+        // `ds_append` (`ds_consume`): the dword at the instruction's own offset goes up
+        // (down) by the number of lanes that run it, and what it held returns to them all.
+        // unverified: the offset taken in bytes, as the other LDS instructions' are; only
+        // offset 0 has been seen.
+        if matches!(name, "ds_append" | "ds_consume") {
+            use super::bitcode::Rmw;
+            let op = if name == "ds_append" { Rmw::Add } else { Rmw::Sub };
+            let (k, zero) = (self.s.m.i32(offset / 4), self.s.m.i32(0));
+            let read = dst_reg.and_then(|r| inst.write(Reg::V(r))).is_some_and(|v| {
+                self.x.p.blocks.iter().any(|b| {
+                    b.phis.iter().any(|p| self.read_phis.contains(&p.value) && p.args.contains(&v))
+                        || b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == v))
+                })
+            });
+            if !read {
+                // Nothing reads what returns: each lane adds one of its own, which
+                // leaves the same count behind.
+                let one = self.s.m.i32(1);
+                let at = self.begin_guarded(guard);
+                let lds = self.s.lds();
+                let p = self.s.m.element(self.cur, lds, k);
+                let r = self.s.m.atomic(self.cur, op, p, one);
+                let r = self.end_guarded(at, &[(r, zero)])[0];
+                if let Some(reg) = dst_reg {
+                    self.write(inst, Reg::V(reg), r, None);
+                }
+                return Ok(());
+            }
+            // What returns is one value for the wave (the code adds each lane's place
+            // among the lanes that run, `v_mbcnt`, to it): the wave's first lane adds
+            // the count of the lanes that run, the others nothing, and all take what
+            // that lane found. A host wave is a wave of its own in this, as in the
+            // places the code counts; not where two host waves stand for one of the
+            // console's and the places are the console's.
+            if self.halves.is_some() {
+                return Err("the count ds_append returns in a half-wave");
+            }
+            self.cross_lane(false)?;
+            let (i32t, c) = (self.s.t.i32, self.cur);
+            let runs = guard.unwrap_or_else(|| self.s.m.bool(true));
+            let count = self.s.op(c, "waveAllOp", Attr::NoUnwind, i32t, 135, &[runs]);
+            let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let head = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+            let first = self.s.m.cmp(c, pred::EQ, lane, head);
+            let add = self.s.m.select(c, first, count, zero);
+            let lds = self.s.lds();
+            let p = self.s.m.element(c, lds, k);
+            let old = self.s.m.atomic(c, op, p, add);
+            let base = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+            if let Some(reg) = dst_reg {
+                self.write(inst, Reg::V(reg), base, guard);
+            }
+            return Ok(());
+        }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
         // (out-of-bounds console accesses read 0 and drop writes).
@@ -6566,6 +6710,44 @@ impl<'a> Lower<'a> {
             .all(|&a| self.dead(a, seen))
     }
 
+    /// Whether the scalar value `v` is all ones or zero, the same for the whole wave:
+    /// a flag made a mask (`s_cselect -1, 0`), or masks of that kind put together
+    /// (`s_and`, `s_or`...). As a lane mask it has every lane or none, whatever the
+    /// lanes are, so a select by it asks only whether it is zero.
+    fn all_or_none(&self, v: Value, depth: u8) -> bool {
+        let Some(&b) = self.def_block.get(&v) else {
+            return false;
+        };
+        let Some(inst) = self.x.p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else {
+            return false;
+        };
+        let name = inst.name();
+        let Some(op) = name.strip_suffix("_b32").or_else(|| name.strip_suffix("_b64")) else {
+            return false;
+        };
+        let (Some(dword), Fields::Sop { src, .. }) = (inst.writes.iter().position(|w| w.1 == v), &inst.fields) else {
+            return false;
+        };
+        // (A write of the pair alone: SCC and EXEC are other writes.)
+        if !matches!(inst.writes.get(dword), Some((Reg::S(code), _)) if *code != EXEC && *code != EXEC + 1) {
+            return false;
+        }
+        let whole = |o: &Operand| match *o {
+            Operand::Const(128 | 193) => true,
+            Operand::Scalar { code, .. } if code != NULL && code != EXEC && code != EXEC + 1 && depth > 0 => inst
+                .read(Reg::S(code + dword as u8))
+                .is_some_and(|from| self.all_or_none(from, depth - 1)),
+            _ => false,
+        };
+        let n = match op {
+            "s_cselect" => return matches!(src[..], [Operand::Const(128 | 193), Operand::Const(128 | 193)]),
+            "s_mov" | "s_not" => 1,
+            "s_and" | "s_or" | "s_xor" | "s_nand" | "s_nor" | "s_xnor" | "s_andn2" | "s_orn2" => 2,
+            _ => return false,
+        };
+        src.len() == n && src.iter().all(whole)
+    }
+
     /// The scalar value `v` is a plain copy of (`s_mov_b32`, or a dword of `s_mov_b64`,
     /// from a register).
     fn moved_from(&self, v: Value) -> Option<Value> {
@@ -6861,7 +7043,11 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
+        // (`s_bitreplicate_b64_b32` writes 64 bits from 32: its name ends as its source.)
+        let wide = name.ends_with("_b64")
+            || name.ends_with("_u64")
+            || name.ends_with("_i64")
+            || name == "s_bitreplicate_b64_b32";
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
             let nonzero = |l: &mut Self, a: V, b: V| {
@@ -7024,6 +7210,17 @@ impl<'a> Lower<'a> {
                     self.set(scc, Val::Bit(s));
                     Ok(())
                 }
+                "s_brev_b64" => {
+                    // The 64 bits end for end: each half reversed into the other's place.
+                    // SCC is left.
+                    let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
+                    let i32t = self.s.t.i32;
+                    let rl = self.s.op(c, "unary.i32", Attr::ReadNone, i32t, 30, &[b]);
+                    let rh = self.s.op(c, "unary.i32", Attr::ReadNone, i32t, 30, &[a]);
+                    self.set(lo, Val::I32(rl));
+                    self.set(hi, Val::I32(rh));
+                    Ok(())
+                }
                 "s_bfm_b64" => {
                     // A mask of S0[5:0] bits from bit S1[5:0]; SCC is left.
                     let (w, at) = (src32(self, 0)?, src32(self, 1)?);
@@ -7075,6 +7272,13 @@ impl<'a> Lower<'a> {
         let (r, carry): (V, Option<V>) = match name {
             "s_mov_b32" => (src32(self, 0)?, None),
             "s_movk_i32" => (sext16(self), None),
+            "s_cmovk_i32" => {
+                // The constant where SCC is set, what the register held where not.
+                let cond = self.scc_in(inst)?;
+                let d = dst.as_ref().ok_or("a missing operand")?;
+                let (k, old) = (sext16(self), self.operand(inst, d)?);
+                (self.s.m.select(c, cond, k, old), None)
+            }
             "s_quadmask_b32" => {
                 let pixels = src32(self, 0)?;
                 (self.quad_mask(pixels), None)
@@ -7889,6 +8093,44 @@ impl<'a> Lower<'a> {
                     }
                 }
                 return Ok(());
+            }
+            // The third dword alone of a buffer view at a fixed place in a table, only
+            // compared with zero: its count of records, read to ask whether a buffer is
+            // there at all (the code goes round everything where it is none).
+            // shortcut: the view's address in its place, zero where no view is; a view
+            // of no records at an address would be taken as there.
+            if count == 1
+                && let Some(a) = address
+                && a.dynamic.is_none()
+                && a.offset % 32 == 8
+                && let Some(&rp) = self.x.native.layout.get(a.param)
+                && rp.root == RootType::Table
+                && let Some(v) = inst.write(Reg::S(code))
+            {
+                use super::shader::USER_VIEW_ADDRESS;
+                let dword = (a.offset - 8) / 4;
+                let buffer = self.x.native.used.iter().any(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords == dword
+                        && u.dwords == 4
+                        && matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
+                });
+                let zero = |o: &Operand| matches!(o, Operand::Const(128));
+                let asked = self.x.p.blocks.iter().all(|b| {
+                    b.phis.iter().all(|p| !p.args.contains(&v))
+                        && b.insts.iter().filter(|i| i.reads.iter().any(|r| r.1 == v)).all(|i| {
+                            matches!(i.name(), "s_cmp_lg_i32" | "s_cmp_eq_i32" | "s_cmp_lg_u32" | "s_cmp_eq_u32")
+                                && matches!(&i.fields, Fields::Sop { src, .. } if src.iter().any(zero))
+                        })
+                });
+                if buffer && asked {
+                    let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
+                    let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
+                    let there = self.s.m.bin(self.cur, Bin::Or, lo, hi);
+                    self.write(inst, Reg::S(code), there, None);
+                    return Ok(());
+                }
             }
             if std::env::var_os("ZIP_DESC_WHY").is_some() {
                 eprintln!(
@@ -9262,10 +9504,19 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(rest) = name.strip_prefix("v_cmp_").or(name.strip_prefix("v_cmpx_")) {
-            let r = if v.dpp.is_some() {
-                Err("a compare with DPP")
-            } else {
-                self.compare(inst, rest)
+            // With DPP the first source comes from another lane, as any operation's.
+            // shortcut: only where every lane writes its bit (no row or bank left out,
+            // sources outside the row read as zero); a lane left out has no bit.
+            let r = match v.dpp.map(|d| self.dpp(inst, d)) {
+                None => self.compare(inst, rest),
+                Some(Ok((x, None))) => {
+                    self.src0 = Some(x);
+                    let r = self.compare(inst, rest);
+                    self.src0 = None;
+                    r
+                }
+                Some(Ok((_, Some(_)))) => Err("a compare with DPP"),
+                Some(Err(why)) => Err(why),
             };
             if let Err(why) = r {
                 for &(_, w) in &inst.writes {
@@ -10153,6 +10404,13 @@ impl<'a> Lower<'a> {
                 const UNTRACKED: Why = "a select on an untracked mask";
                 let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
                     Some(m) => self.boolean(m, c)?,
+                    // A wave-wide flag made a mask, never joined with lanes: the
+                    // lane is in it where it is not zero.
+                    None if mask.is_some_and(|m| self.all_or_none(m, 8)) => {
+                        let lo = self.i32_of(mask.ok_or(UNTRACKED)?).map_err(|_| UNTRACKED)?;
+                        let z = self.s.m.i32(0);
+                        self.s.m.cmp(c, pred::NE, lo, z)
+                    }
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
                     // this lane's bit of it. Exact where host lanes are
@@ -11234,11 +11492,17 @@ impl<'a> Lower<'a> {
         };
         let op = if k == 2 { v.dst } else { v.src.get(k).copied() };
         let op = op.ok_or("a missing operand")?;
-        if matches!(op, Operand::Const(_) | Operand::Literal(_)) {
-            // shortcut: no constant operand seen; its high half is not known.
-            return Err("a constant operand of v_pk_fmac_f16");
-        }
-        let x = self.operand(inst, &op)?;
+        // A constant is its 32 bits cut in two as a register's are: a literal
+        // as written, an inline float as a half in the low 16 bits over zero
+        // (so the high half of the operation takes 0.0), an inline integer
+        // with its sign through the high half.
+        // unverified: the high half of an inline float, taken as the
+        // assemblers encode it for this generation, not seen on the console.
+        let x = if matches!(op, Operand::Const(_) | Operand::Literal(_)) {
+            self.f16_operand(inst, &op)?
+        } else {
+            self.operand(inst, &op)?
+        };
         let c = self.cur;
         let x = if high {
             let k16 = self.s.m.i32(16);
@@ -11386,7 +11650,24 @@ impl<'a> Lower<'a> {
                     "v_subrev_nc_u32" => (Bin::Sub, b, a),
                     _ => (Bin::Mul, a, b),
                 };
-                self.s.m.bin(c, op, a, b)
+                let r = self.s.m.bin(c, op, a, b);
+                // `clamp` on the unsigned add and subtract: the result held at
+                // the end it would wrap past (0 of a subtract, all ones of an add).
+                let clamped = matches!(&inst.fields, Fields::Valu(v) if v.clamp);
+                match (clamped, op) {
+                    (false, _) => r,
+                    (true, Bin::Sub) => {
+                        let under = self.s.m.cmp(c, pred::IULT, a, b);
+                        let zero = k(self, 0);
+                        self.s.m.select(c, under, zero, r)
+                    }
+                    (true, Bin::Add) => {
+                        let over = self.s.m.cmp(c, pred::IULT, r, a);
+                        let ones = k(self, u32::MAX);
+                        self.s.m.select(c, over, ones, r)
+                    }
+                    (true, _) => return Err("integer output modifiers"),
+                }
             }
             "v_xnor_b32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -14431,11 +14712,19 @@ impl<'a> Lower<'a> {
                 // number was taken all the same, and the module written with a value used
                 // before its definition: the bitcode writer's panic, in three and then a
                 // dozen of the compute programs a title hands over as parts.)
-                let elsewhere = st.bools.support(args[n]).into_iter().any(|a| {
-                    matches!(a, Atom::Opaque(x) if self.def_block.get(&x).is_some_and(|&d| !dominates(d, q)))
-                });
-                if elsewhere {
-                    return Err(unsupported(offset, "a lane mask joined on a path that need not have written it"));
+                // Such a number is brought there through joins of its own, no lanes on
+                // the ways that never wrote it ([`Self::carry`]).
+                const ELSEWHERE: Why = "a lane mask joined on a path that need not have written it";
+                for a in st.bools.support(args[n]) {
+                    let Atom::Opaque(x) = a else { continue };
+                    let Some(&d) = self.def_block.get(&x) else { continue };
+                    if dominates(d, q) || self.no_lanes(x) || self.carried.contains_key(&(x, qb)) {
+                        continue;
+                    }
+                    let from = self.tail[d].ok_or_else(|| unsupported(offset, ELSEWHERE))?;
+                    let bit = self.atom(Atom::Opaque(x), from).map_err(|_| unsupported(offset, ELSEWHERE))?;
+                    let v = self.carry(bit, d, q, &dominates);
+                    self.carried.insert((x, qb), v);
                 }
                 let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
                 incoming.push((x, qb));

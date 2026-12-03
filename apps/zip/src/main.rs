@@ -206,7 +206,8 @@ enum Command {
         /// the launcher has it written.
         dir: Option<PathBuf>,
         /// List instead the shortest 0x218 program whose outcome has this
-        /// text in it (the code of the game: not to be passed on).
+        /// text in it (the code of the game: not to be passed on). Sixteen
+        /// hex digits are taken as the hash a run's log names a shader by.
         #[arg(long)]
         show: Option<String>,
         /// Report only the 0x218 programs whose outcome in the last report

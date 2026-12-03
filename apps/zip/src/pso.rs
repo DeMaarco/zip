@@ -110,6 +110,21 @@ fn as_compute(parts: &[(u32, Vec<u8>)], root: &[u8]) -> String {
     // A panic of the translator is an outcome too: in a run it would take
     // the thread that translates with it.
     match std::panic::catch_unwind(|| zip_shader::emit::translate(&container)) {
+        // A root signature holds 64 dwords: each user-data dword one, a root constant
+        // buffer two, another root view at least one (as a table of one). A program
+        // that asks for more translates and is then refused by the card
+        // ("host root signature refused" in a run's log).
+        Ok(Ok(host))
+            if host.user_data_dwords() + 2 * host.root_cbvs.len() as u32
+                + (host.root_srvs.len() + host.root_uavs.len()) as u32
+                > 64 =>
+        {
+            format!(
+                "read and lowered, but its root signature does not fit{constants}: {} user-data dwords and {} root views",
+                host.user_data_dwords(),
+                host.root_cbvs.len() + host.root_srvs.len() + host.root_uavs.len(),
+            )
+        }
         Ok(Ok(_)) => format!("translated (waves of {} lanes{constants})", if native.wave64 { 64 } else { 32 }),
         Ok(Err(e)) => format!("read, but not translated{constants}: {}", reason(&e)),
         Err(panic) => format!(
@@ -302,8 +317,20 @@ impl Slot {
 const SLOW: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// [`as_compute`] of each 0x218 description of `dumps`, on every core.
-fn outcomes(dumps: &[(String, Dump)]) -> Vec<Option<String>> {
+fn outcomes(dumps: &[(String, Dump)], kept: &Path) -> Vec<Option<String>> {
+    use std::io::Write;
     use std::sync::Mutex;
+    // The title makes the same program many times over: each is translated
+    // once, at the first description with its parts and root signature.
+    let mut firsts: std::collections::HashMap<(&[(u32, Vec<u8>)], &[u8]), usize> = std::collections::HashMap::new();
+    let first: Vec<usize> = dumps
+        .iter()
+        .enumerate()
+        .map(|(i, (_, d))| *firsts.entry((&d.parts[..], &d.root[..])).or_insert(i))
+        .collect();
+    // Each outcome goes to the kept file as it comes (a later line of a name
+    // is the one read), so a pass cut short leaves what it got to.
+    let log = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(kept).ok());
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let next = AtomicUsize::new(0);
@@ -319,11 +346,19 @@ fn outcomes(dumps: &[(String, Dump)]) -> Vec<Option<String>> {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some((_, d)) = dumps.get(i) else { break };
-                        if d.slot != 0x218 {
+                        if d.slot != 0x218 || first[i] != i {
                             continue;
                         }
                         *mine.lock().unwrap_or_else(|e| e.into_inner()) = Some((i, std::time::Instant::now(), false));
                         let outcome = as_compute(&d.parts, &d.root);
+                        if let Some(file) = log.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                            let lines: String = (i..dumps.len())
+                                .filter(|&j| first[j] == i)
+                                .map(|j| format!("{}	{outcome}
+", dumps[j].0))
+                                .collect();
+                            let _ = file.write_all(lines.as_bytes());
+                        }
                         *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
                         *mine.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
@@ -349,7 +384,8 @@ fn outcomes(dumps: &[(String, Dump)]) -> Vec<Option<String>> {
         }
         done.store(true, Ordering::Relaxed);
     });
-    out.into_iter().map(|o| o.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+    let out: Vec<Option<String>> = out.into_iter().map(|o| o.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
+    (0..out.len()).map(|i| out[first[i]].clone().filter(|_| dumps[i].1.slot == 0x218)).collect()
 }
 
 /// The report of the dump in `dir`, and how many files were not dumps.
@@ -399,7 +435,7 @@ fn summary(dir: &Path, only: Option<&str>) -> Result<(String, usize)> {
         }
     }
     let mut slots: BTreeMap<u32, Slot> = BTreeMap::new();
-    for ((name, d), compute) in dumps.iter().zip(outcomes(&dumps)) {
+    for ((name, d), compute) in dumps.iter().zip(outcomes(&dumps, &outcomes_file(dir))) {
         if let Some(outcome) = &compute {
             saved.insert(name.clone(), outcome.clone());
         }
@@ -419,9 +455,18 @@ fn summary(dir: &Path, only: Option<&str>) -> Result<(String, usize)> {
 /// ([`as_compute`]) has `what` in it, listed for reading: its file, what
 /// stopped it and where, its root parameters and resources, and its code.
 fn show(dir: &Path, what: &str) -> Result<()> {
+    // Sixteen hex digits are the name a run's log gives a shader (the start of
+    // its container's hash, `hash=` in "shader does not translate"): the
+    // description that makes that container, whatever its outcome.
+    let by_hash = what.len() == 16 && what.bytes().all(|b| b.is_ascii_hexdigit());
+    let named = |d: &Dump| {
+        let part = |word: u32| d.parts.iter().find(|(w, _)| *w == word).map_or(&[][..], |(_, b)| b.as_slice());
+        let container = zip_shader::native::fspx_container(part(1), part(3), part(5), part(7), &d.root);
+        blake3::hash(&container).to_hex()[..16].eq_ignore_ascii_case(what)
+    };
     // By the outcomes kept from the last report, where there are any: only
     // the programs that had `what` then are translated again.
-    let saved = saved_outcomes(dir);
+    let saved = if by_hash { BTreeMap::new() } else { saved_outcomes(dir) };
     // The candidates by the length of their code, and the first of them that
     // still has `what`: the short ones are translated in no time.
     let mut candidates: Vec<(usize, String, Dump)> = Vec::new();
@@ -443,7 +488,7 @@ fn show(dir: &Path, what: &str) -> Result<()> {
     candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let least = candidates
         .into_iter()
-        .find(|(_, _, d)| as_compute(&d.parts, &d.root).contains(what))
+        .find(|(_, _, d)| if by_hash { named(d) } else { as_compute(&d.parts, &d.root).contains(what) })
         .map(|(code, name, d)| (name, d, code));
     let Some((name, d, _)) = least else {
         println!("no 0x218 description there whose outcome has {what:?} in it");
@@ -455,8 +500,20 @@ fn show(dir: &Path, what: &str) -> Result<()> {
     let native = zip_shader::native::fspx_program(c.part(zip_shader::FourCC::ACCC).context("no ACCC part")?.data)?;
     println!("{name}");
     println!("{}", as_compute(&d.parts, &d.root));
-    if let Ok(Err(e)) = std::panic::catch_unwind(|| zip_shader::emit::translate(&container)) {
-        println!("{e}");
+    match std::panic::catch_unwind(|| zip_shader::emit::translate(&container)) {
+        Ok(Err(e)) => println!("{e}"),
+        // What the host is asked to bind for it: a root signature has room for 64
+        // dwords, a table one, a root view two, each user-data dword one.
+        Ok(Ok(host)) => println!(
+            "host: {} user-data dwords (the last at {:?}), root views {} constant buffers {} read {} written, {} static samplers",
+            host.user_data.len(),
+            host.user_data.iter().map(|u| u.index).max(),
+            host.root_cbvs.len(),
+            host.root_srvs.len(),
+            host.root_uavs.len(),
+            host.static_samplers.len(),
+        ),
+        Err(_) => {}
     }
     println!("{:?}", native.io);
     for p in &native.layout {

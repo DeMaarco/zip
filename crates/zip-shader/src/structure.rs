@@ -844,8 +844,22 @@ impl<'a> Lanes<'a> {
         // lowering refuses what reads it instead of taking the other
         // pair's lanes 32-63. Not where the low dword holds a number: see
         // the shortcut in `mask`.
+        // Nor where the other high dword is a number put there alone after a
+        // compare wrote the pair (`s_mov_b32 hi, <a float's bits>`: the register
+        // taken for something else, the low one left as it was) and the two only
+        // meet as the arguments of a join: no read is of those lanes. Zero and all
+        // ones are left as lanes they could be.
+        let reused = |l: &Self, (lo, hi): Key| {
+            let def = |v: Value| l.defs.get(&v).map(|&(b, i)| &l.p.blocks[b].insts[i]);
+            let number = def(hi).is_some_and(|i| {
+                i.name() == "s_mov_b32"
+                    && matches!(&i.fields, Fields::Sop { src, .. }
+                        if matches!(src[..], [Operand::Literal(x)] if x != 0 && x != u32::MAX))
+            });
+            number && def(lo).is_some_and(|i| i.name().starts_with("v_cmp"))
+        };
         let (mut high, mut split) = (Map::default(), HashSet::new());
-        let keys = self.masks.keys().chain(self.other.keys());
+        let keys = self.masks.keys().chain(self.other.keys().filter(|&&k| !reused(&self, k)));
         for &(lo, hi) in keys.chain(&self.seen) {
             if *high.entry(lo).or_insert(hi) != hi {
                 split.insert(lo);
@@ -933,9 +947,23 @@ impl<'a> Lanes<'a> {
                 // `s_mov_b32 exec_hi, lit`: every eighth lane of a wave64 program, say).
                 let half = |d: Option<(usize, usize)>| {
                     let inst = def(d)?;
-                    let Fields::Sop { src, .. } = &inst.fields else {
+                    let Fields::Sop { src, imm, .. } = &inst.fields else {
                         return None;
                     };
+                    if inst.name() == "s_movk_i32" {
+                        return imm.map(|k| u64::from(i32::from(k as i16) as u32));
+                    }
+                    let k = |o: &Operand| match *o {
+                        Operand::Literal(x) => Some(u64::from(x)),
+                        Operand::Const(c @ 128..=192) => Some(u64::from(c) - 128),
+                        _ => None,
+                    };
+                    // (two 16-bit constants side by side: lanes 0 and 16 of the half)
+                    if inst.name() == "s_pack_ll_b32_b16"
+                        && let [a, b] = &src[..]
+                    {
+                        return k(a).zip(k(b)).map(|(a, b)| a & 0xFFFF | (b & 0xFFFF) << 16);
+                    }
                     (inst.name() == "s_mov_b32").then_some(())?;
                     match src.first()? {
                         Operand::Literal(x) => Some(u64::from(*x)),
@@ -1016,6 +1044,25 @@ impl<'a> Lanes<'a> {
             (Some((b, _)), _) | (_, Some((b, _))) => b,
             _ => return None,
         };
+        // One register of a wave64 pair joined here and the other a number a 32-bit
+        // operation of this block made (`s_lshl_b32 s52, 1, s47` beside a loop's join
+        // of s53): two registers used apart, which a way round a later write of the
+        // pair (`s_cbranch_execz` past `s_mov_b64 s[52:53], 0`) brings to a read of
+        // it. No lane mask is joined: as one, the join was asked for lanes on the way
+        // in, where the number is not yet written.
+        if p.wave64 && lo.is_some() != hi.is_some() {
+            let own = if lo.is_some() { k.1 } else { k.0 };
+            let number = self.defs.get(&own).is_some_and(|&(b, i)| {
+                let inst = &p.blocks[b].insts[i];
+                let name = inst.name();
+                matches!(inst.fields, Fields::Sop { .. })
+                    && !name.starts_with("s_mov")
+                    && ["_b32", "_i32", "_u32"].iter().any(|w| name.ends_with(w))
+            });
+            if number {
+                return None;
+            }
+        }
         let target = &p.blocks[block];
         let arg = |phi: Option<(usize, usize)>, own: Value, n: usize| {
             phi.map_or(own, |(_, i)| target.phis[i].args[n])
@@ -1064,6 +1111,28 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+        // A way in that brings no lane mask at all (a register the lanes that took the
+        // other way wrote, `v_cmp` behind `s_cbranch_execz`, still holding a number on
+        // the way round): the join spelled out by its ways in, each lane taking what its
+        // own brings. What reads it masks it with the lanes that ran the write
+        // (`s_and_b64 s, s, exec`), and the number then drops out of the result; as a
+        // join by name it would be asked for a value on that way, which there is none.
+        // (Only where a way brings the bare number: a join spelled out that way goes
+        // into the next one as a mask like any other, or every join after it would be
+        // spelled out too, and the conditions of the programs that have many outgrow
+        // what is kept of them: 27 that translated stopped at that.)
+        if forward.len() == args.len()
+            && forward.iter().any(|f| {
+                matches!(self.b.node(f.1), Some((Atom::Opaque(_), Bool::FALSE, Bool::TRUE)))
+            })
+        {
+            let mut m = Bool::FALSE;
+            for &(e, arm) in &forward {
+                let arm = self.b.and(e, arm);
+                m = self.b.or(m, arm);
+            }
+            return Some((m, derived));
+        }
         if self.phi_join_ids.insert(id) {
             self.phi_joins.push(PhiJoin {
                 block,
@@ -1106,7 +1175,7 @@ impl<'a> Lanes<'a> {
 
     /// Lane-mask meaning of a lane-width scalar operation.
     fn sop(&mut self, inst: &Inst) -> Option<SopMasks> {
-        let Fields::Sop { dst, src, .. } = &inst.fields else {
+        let Fields::Sop { dst, src, imm } = &inst.fields else {
             return None;
         };
         // A constant lane set an instruction builds: so many lanes from a lane on
@@ -1119,6 +1188,14 @@ impl<'a> Lanes<'a> {
             _ => None,
         };
         let built = match (inst.name(), wave64) {
+            // (a constant end for end: `-16` is every lane but the last four)
+            ("s_brev_b32", false) => match src.first() {
+                Some(&Operand::Const(c @ 193..=208)) => Some(u64::from((192 - i32::from(c)) as u32)),
+                o => k(o).map(|x| x & 0xFFFF_FFFF),
+            }
+            .map(|x| u64::from((x as u32).reverse_bits())),
+            // (the lanes of a wave32 program from a 16-bit constant: its first eight)
+            ("s_movk_i32", false) => imm.map(|k| u64::from(i32::from(k as i16) as u32)),
             ("s_bfm_b64", true) => k(src.first()).zip(k(src.get(1))).map(|(n, at)| ((1u64 << (n & 63)) - 1) << (at & 63)),
             ("s_bfm_b32", false) => k(src.first()).zip(k(src.get(1))).map(|(n, at)| (((1u64 << (n & 31)) - 1) << (at & 31)) & 0xFFFF_FFFF),
             ("s_bitreplicate_b64_b32", true) => k(src.first()).map(|pattern| {
@@ -1322,7 +1399,12 @@ impl<'a> Lanes<'a> {
                         && let Some(k) = self.key(|r| inst.read(r), code)
                     {
                         let phi = self.phis.contains_key(&k.0) || self.phis.contains_key(&k.1);
-                        takes_mask |= self.masks.contains_key(&k) || phi && self.mask(k).1;
+                        // (A 32-bit operation of a wave64 program reads one register: the
+                        // one after it is no half of a pair with it, and a join there (a
+                        // loop's other counter) made a lane-mask join of the two, asked
+                        // for a value on the way in where the first is not yet written.)
+                        let narrow = self.p.wave64 && name.ends_with("_b32");
+                        takes_mask |= self.masks.contains_key(&k) || phi && !narrow && self.mask(k).1;
                     }
                 }
                 let touches_exec =
