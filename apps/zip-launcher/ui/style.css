@@ -154,6 +154,7 @@ button { font: inherit; color: inherit; }
 
 .side-foot { padding: 12px 8px 0; border-top: 1px solid var(--line); }
 .cache-line { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+.bar-line { margin-top: 6px; cursor: help; }
 .side-links { display: flex; gap: 14px; margin-top: 10px; }
 
 .content {

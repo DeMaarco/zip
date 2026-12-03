@@ -596,10 +596,13 @@ impl Drop for StagingPiece {
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
-/// `ZIP_STAGING_BAR=1`: staging blocks in resizable-BAR card memory (off by default).
+/// Staging blocks in the card's memory the CPU maps (a resizable BAR), where
+/// the host offers it and the card has room; `ZIP_STAGING_BAR=0`: in the PC's
+/// memory, as before. The CPU only writes them (the detiling), so nothing
+/// reads through the bus. Not timed on a card yet.
 pub(crate) fn staging_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ZIP_STAGING_BAR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ZIP_STAGING_BAR").is_none_or(|v| v != "0"))
 }
 
 /// Cap for `STAGING` blocks allocated in `NON_LOCAL` (shared PC GPU memory) when
@@ -644,7 +647,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
             return None;
         }
         let vmem = host.video_memory();
-        // `ZIP_STAGING_BAR=1`: the block in the card's memory the CPU maps
+        // (`ZIP_STAGING_BAR=0`: not) The block in the card's memory the CPU maps
         // (resizable BAR) while the card is under 85 % of its budget, so that
         // staging takes none of the PC's memory; else the PC's, as before.
         let on_card = staging_bar()

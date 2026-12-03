@@ -419,6 +419,13 @@ function render() {
   dot.className = "dot " + ({ ready: "ok", missing: "warn", failed: "bad", checking: "busy" }[v.cache.state] || "");
   $("cache-text").textContent = v.clearing ? "Borrando la caché…" : v.cache.state === "none" ? "Caché" : v.cache.state === "ready" ? v.cache.text : v.cache.state === "checking" ? "Revisando la caché…" : "Faltan shaders en la caché";
   $("cache-line").title = v.cache.text;
+
+  // Whether the card's memory is mapped by the CPU (a resizable BAR).
+  const bar = v.bar || { state: "none", text: "", detail: "" };
+  $("bar-line").hidden = bar.state === "none";
+  $("bar-dot").className = "dot " + (bar.state === "on" ? "ok" : "warn");
+  $("bar-text").textContent = bar.text;
+  $("bar-line").title = bar.detail;
   $("clear-cache").disabled = v.clearing || !!(v.preload && !finished(v.preload));
 
   // The action bar.

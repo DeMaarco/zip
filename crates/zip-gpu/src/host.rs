@@ -20,6 +20,15 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+/// The host card's name and whether the CPU maps its memory
+/// ([`Host::mapped_card_memory`]: a resizable BAR switched on in the firmware,
+/// and a system and driver that offer it), for the launcher's window
+/// (`zip cache-check`). `None` without a host.
+pub fn card_mapped_memory() -> Option<(String, bool)> {
+    let host = host()?;
+    Some((host.card_name().unwrap_or_default(), host.mapped_card_memory()))
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects. The console's PRESENT is its own bit
 /// (0x10_0000, GDK gen9 header) where the host's is 0 (common) and
@@ -11987,6 +11996,15 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// The card's name, as the system gives it.
+    fn card_name(&self) -> Option<String> {
+        // SAFETY: a plain DXGI descriptor query.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let name = String::from_utf16_lossy(&desc.Description);
+        let name = name.trim_end_matches(' ').trim();
+        (!name.is_empty()).then(|| name.to_owned())
     }
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU

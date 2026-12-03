@@ -65,6 +65,7 @@ if (!window.__TAURI__) {
       game_name: settings.game_exe.split("\\").pop().replace(/\.exe$/i, ""),
       problems, warnings, status, status_bad: false,
       cache: cache === "ready" ? { state: "ready", text: "4536 shaders en caché", entries: 4536 } : { state: "missing", text: problems[0] || "", entries: 0 },
+      bar: { state: "on", text: "Resizable BAR activo", detail: "AMD Radeon RX 7700 XT: zip escribe directamente en la memoria de la tarjeta." },
       clearing: false, can_preload: true, preload: progress(), run: r,
       command_line: `$env:ZIP_LOG = "info"\n& "C:\\zip\\target\\release\\zip.exe" run "${settings.game_exe}" --console ${settings.console} --unimplemented trap --execute`,
       config_output: "", send_log_available: true,

@@ -81,6 +81,20 @@ pub fn shader_translation_id() -> Option<String> {
     }
 }
 
+/// The host card's name and whether the CPU maps its memory (a resizable
+/// BAR that is on, with a system and driver that offer it); `None` without
+/// a host.
+pub fn card_mapped_memory() -> Option<(String, bool)> {
+    #[cfg(windows)]
+    {
+        zip_gpu::card_mapped_memory()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Whether the bytes of a file of the shader cache are something a run
 /// reads (`Some`: and whether this build of the translator made it), or
 /// would be removed and translated again in the middle of play (`None`).

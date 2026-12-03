@@ -265,6 +265,11 @@ pub fn run(game: Option<PathBuf>, repair: bool, all: bool) -> Result<()> {
     println!("left_over={}", left_over.len());
     println!("empty={}", empty.len());
     println!("removed={removed}");
+    // (Before `warmed`, the line the launcher takes the answer by.)
+    if let Some((name, mapped)) = zip_hle::modules::d3d12x::card_mapped_memory() {
+        println!("card={name}");
+        println!("card.mapped={}", if mapped { "yes" } else { "no" });
+    }
     println!("warmed={}", state.word());
     Ok(())
 }

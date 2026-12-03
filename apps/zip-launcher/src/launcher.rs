@@ -634,6 +634,12 @@ pub struct Launcher {
     run_seen: bool,
 }
 
+/// What to do where the card's memory is not mapped by the CPU.
+const BAR_OFF: &str = "Windows no deja a zip escribir directamente en la memoria de la tarjeta, así que las texturas \
+                       y los buffers pasan antes por la memoria del PC. Activa «Resizable BAR» (o «Re-Size BAR \
+                       Support») y «Above 4G Decoding» en la BIOS, con el arranque en UEFI (CSM apagado). Si ya \
+                       lo están, actualiza el controlador de la tarjeta y Windows 11.";
+
 /// How often the note of a finished preload is looked at.
 const NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -654,6 +660,10 @@ struct CacheReport {
     removed: u64,
     /// `yes`, or why not: `never`, `translator`, `game`, `damaged`.
     warmed: String,
+    /// The card `zip` opened, and whether the CPU maps its memory (a
+    /// resizable BAR that is on); `None`: an older `zip`, which does not say.
+    card: String,
+    card_mapped: Option<bool>,
 }
 
 impl CacheReport {
@@ -671,6 +681,12 @@ impl CacheReport {
             left_over: number("left_over"),
             empty: number("empty"),
             removed: number("removed"),
+            card: value("card").unwrap_or_default().to_owned(),
+            card_mapped: value("card.mapped").and_then(|v| match v {
+                "yes" => Some(true),
+                "no" => Some(false),
+                _ => None,
+            }),
         })
     }
 
@@ -1063,6 +1079,9 @@ impl Launcher {
     fn warnings(&self) -> Vec<String> {
         let s = &self.settings;
         let mut warnings = Vec::new();
+        if let CacheState::Known(CacheReport { card_mapped: Some(false), .. }) = &self.cache {
+            warnings.push(format!("Resizable BAR está apagado: irá más lento. {BAR_OFF}"));
+        }
         if !s.fsr_version.on()
             && s.console == Console::SeriesS
             && !s.output.is_empty()
@@ -1487,6 +1506,18 @@ pub struct CacheView {
     entries: u64,
 }
 
+/// Whether the card's memory is mapped by the CPU (a resizable BAR), as the
+/// window shows it.
+#[derive(Debug, Serialize)]
+pub struct BarView {
+    /// `none` (not known: no check yet, or a `zip` that does not say), `on`
+    /// or `off`.
+    state: &'static str,
+    text: String,
+    /// The card and what to do, for the line's tooltip.
+    detail: String,
+}
+
 /// The game started from here.
 #[derive(Debug, Serialize)]
 pub struct RunView {
@@ -1510,6 +1541,7 @@ pub struct View {
     status: String,
     status_bad: bool,
     cache: CacheView,
+    bar: BarView,
     clearing: bool,
     can_preload: bool,
     preload: Option<crate::preload::Progress>,
@@ -1570,6 +1602,22 @@ impl Launcher {
         CacheView { state, text, entries }
     }
 
+    fn bar_view(&self) -> BarView {
+        let CacheState::Known(report) = &self.cache else {
+            return BarView { state: "none", text: "Resizable BAR".to_owned(), detail: String::new() };
+        };
+        let card = if report.card.is_empty() { "La tarjeta".to_owned() } else { report.card.clone() };
+        match report.card_mapped {
+            Some(true) => BarView {
+                state: "on",
+                text: "Resizable BAR activo".to_owned(),
+                detail: format!("{card}: zip escribe directamente en la memoria de la tarjeta."),
+            },
+            Some(false) => BarView { state: "off", text: "Resizable BAR apagado".to_owned(), detail: format!("{card}: {BAR_OFF}") },
+            None => BarView { state: "none", text: "Resizable BAR".to_owned(), detail: String::new() },
+        }
+    }
+
     fn choices(&self) -> Choices {
         let at_4k = self.at_4k_on_series_x();
         let mut output = vec![Choice { value: "".into(), label: "La del juego".into(), disabled: None }];
@@ -1604,6 +1652,7 @@ impl Launcher {
             status: self.status.clone(),
             status_bad,
             cache: self.cache_view(),
+            bar: self.bar_view(),
             clearing: self.clearing.is_some(),
             can_preload: self.zip_exe().is_some() && self.game_dir().is_some() && self.clearing.is_none(),
             preload: self.preload_progress(),
@@ -1698,6 +1747,13 @@ mod tests {
         assert_eq!(report.note, PathBuf::from(r"C:\project\cache\shaders\warmed.txt"));
         assert!(report.problem().is_none() && report.found().is_none());
         assert_eq!(CacheReport::parse("error: unrecognized subcommand 'cache-check'"), None, "an older zip");
+        assert_eq!((report.card.as_str(), report.card_mapped), ("", None), "a zip that does not say");
+        let with = |mapped: &str| {
+            CacheReport::parse(&format!("card=AMD Radeon RX 7700 XT\ncard.mapped={mapped}\n{ANSWER}")).unwrap()
+        };
+        assert_eq!((with("yes").card.as_str(), with("yes").card_mapped), ("AMD Radeon RX 7700 XT", Some(true)));
+        assert_eq!(with("no").card_mapped, Some(false));
+        assert_eq!(with("perhaps").card_mapped, None);
         let damaged = ANSWER
             .replace("shaders.unreadable=0", "shaders.unreadable=7")
             .replace("removed=0", "removed=8")

@@ -131,7 +131,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::{on_failure, world_entered};
+pub use host::{card_mapped_memory, on_failure, world_entered};
 #[cfg(windows)]
 pub use memory::prepare_inputs;
 

@@ -1780,7 +1780,7 @@ impl Panel {
         let alive = |i: usize| super::ALIVE[i].load(Ordering::Relaxed);
         // (The blocks, with what no texture has of them now, or the pieces
         // and the buffers made beside them, whichever is more.)
-        let staging = if crate::pool::staging_bar() {
+        let staging = if crate::pool::staging_bar() && host.mapped_card_memory() {
             0
         } else {
             (crate::pool::memory()[1] << 20).max(crate::texture::live_staging_bytes())
