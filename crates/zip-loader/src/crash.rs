@@ -51,6 +51,20 @@ pub fn save_on_crash(ranges: Vec<(usize, usize, std::path::PathBuf)>) {
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// The crash log is the file stderr goes to ([`crash_log_is_stderr`]).
+static IN_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says that the crash log is the file this process's stderr already goes
+/// to (the launcher's run log, `ZIP_LOG_SHARED=1`): every report is printed
+/// whole, so nothing is appended to it a second time.
+pub fn crash_log_is_stderr() {
+    IN_STDERR.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn in_stderr() -> bool {
+    IN_STDERR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
@@ -58,6 +72,11 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
+            if in_stderr() {
+                // (The panic itself was just printed there.)
+                eprint!("{}", title_output());
+                return;
+            }
             append_to_log(&format!(
                 "Zip: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
@@ -77,6 +96,10 @@ pub fn log_crash(text: &str) {
 }
 
 fn append_to_log(text: &str) {
+    // Everything appended is printed too: there, it is in the file already.
+    if in_stderr() {
+        return;
+    }
     let Some(file) = LOG.get() else { return };
     let _ = append_record(file, text);
 }

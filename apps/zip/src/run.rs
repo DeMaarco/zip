@@ -387,17 +387,17 @@ pub fn run(
     }
     zip_loader::report_crashes();
     zip_loader::set_before_thread_shutdown(zip_hle::known_pipelines::flush);
-    // Crash reports beside the run log when there is one (the launcher's
-    // logs folder, which is what people zip and send); else in the project's
-    // `logs` folder (git-ignored); else, outside a source tree or if that
-    // folder cannot be made, in the title's data folder as before.
-    let crash_log = std::env::var_os("ZIP_LOG_FILE")
-        .filter(|v| !v.is_empty())
-        .map(|v| {
-            let run_log = std::path::PathBuf::from(v);
-            let stem = run_log.file_stem().map_or_else(|| "run".into(), |s| s.to_string_lossy().into_owned());
-            run_log.with_file_name(format!("{stem}-crashes.log"))
-        })
+    // Crash reports in the run log itself when there is one (the launcher's
+    // `logs\run.log`: a run is one file, its crashes where they happened
+    // among its lines); else in the project's `logs` folder (git-ignored);
+    // else, outside a source tree or if that folder cannot be made, in the
+    // title's data folder as before.
+    let run_log = std::env::var_os("ZIP_LOG_FILE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    if run_log.is_some() && zip_core::logging::shared() {
+        // stderr is that file already: what is printed is not added again.
+        zip_loader::crash_log_is_stderr();
+    }
+    let crash_log = run_log
         .or_else(|| {
             let logs = zip_core::project_logs_dir()?;
             std::fs::create_dir_all(&logs).ok()?;

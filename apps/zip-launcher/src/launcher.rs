@@ -24,8 +24,9 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 24] = [
+const MANAGED_VARS: [&str; 25] = [
     "ZIP_PIPELINE_BOOK",
+    "ZIP_LOG_SHARED",
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
@@ -589,8 +590,14 @@ fn keep_last_log(logs: &Path) -> std::io::Result<()> {
     std::fs::rename(&log, kept(1))
 }
 
-/// What `zip` prints while it runs, in the logs folder.
+/// What `zip` prints while it runs, in the logs folder, when there is no run
+/// log; with one, it goes into `run.log` (`ZIP_LOG_SHARED`).
 pub const CONSOLE_LOG: &str = "console.log";
+
+/// The files of the run before that a run with its log in one file no
+/// longer writes: left from older versions, they would be taken for this
+/// run's.
+const OLD_SPLIT_LOGS: [&str; 2] = [CONSOLE_LOG, "run-crashes.log"];
 
 /// Logs of earlier runs kept: with the one being written, ten runs.
 const LOGS_KEPT: usize = 9;
@@ -1208,6 +1215,9 @@ impl Launcher {
                 "ZIP_LOG_FILE",
                 display(&self.logs_dir().join("run.log")),
             ));
+            // What `zip` prints goes to the same file ([`Launcher::start`]):
+            // one file per run, with its crash reports in it.
+            env.push(("ZIP_LOG_SHARED", "1".to_owned()));
         }
         env.push(("ZIP_LOG", s.log_level.value().to_owned()));
         // Every pipeline the title creates is written down in the cache, so
@@ -1307,7 +1317,16 @@ impl Launcher {
             send = Some((logs, install, places));
         }
         let command = self.command(&zip, &self.run_args());
-        match crate::session::Session::start(command, &self.logs_dir().join(CONSOLE_LOG), send) {
+        // With the run's log on, what `zip` prints goes into it too: one file.
+        let console = if self.settings.run_log {
+            for old in OLD_SPLIT_LOGS {
+                let _ = std::fs::remove_file(self.logs_dir().join(old));
+            }
+            self.logs_dir().join("run.log")
+        } else {
+            self.logs_dir().join(CONSOLE_LOG)
+        };
+        match crate::session::Session::start(command, &console, send) {
             Ok(session) => {
                 self.run = Some(session);
                 self.run_seen = false;
@@ -1979,6 +1998,11 @@ mod tests {
             l.run_env()
                 .contains(&("ZIP_LOG_FILE", r"C:\project\logs\run.log".to_owned()))
         );
+        // `zip`'s own output goes to that file too.
+        assert!(l.run_env().contains(&("ZIP_LOG_SHARED", "1".to_owned())));
+        assert!(MANAGED_VARS.contains(&"ZIP_LOG_SHARED"));
+        let off = launcher(Settings { run_log: false, ..Settings::default() });
+        assert!(!off.run_env().iter().any(|(name, _)| *name == "ZIP_LOG_SHARED"));
     }
 
     #[test]

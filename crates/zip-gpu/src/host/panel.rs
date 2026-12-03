@@ -1930,6 +1930,76 @@ impl Panel {
     }
 }
 
+/// For the run log's system line: the processor's name, its logical
+/// processors, and the PC's memory as the panel names it.
+pub(super) fn machine() -> (String, usize, String) {
+    let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
+    (cpu_name().to_owned(), threads, ram_name().to_owned())
+}
+
+/// What the load line needs from one look to the next: the processor's
+/// counters, and the process's disk bytes and page faults with when.
+struct Load {
+    cpu: CpuMeter,
+    before: Option<(Instant, [u64; 3])>,
+}
+
+static LOAD: Mutex<Load> =
+    Mutex::new(Load { cpu: CpuMeter { prev: Vec::new(), total_pct: 0.0, cores_pct: Vec::new() }, before: None });
+
+/// The load line, every 5 s in the run log with the pacing line (panel or
+/// not), `key=value` for the panel `zip-logs`: the processor (all, and its
+/// busiest logical processor), the card's sensors as its driver tells them
+/// (`-`: not told), its memory, the PC's and the process's, and the disk.
+pub(super) fn load_line() {
+    let mut load = LOAD.lock().unwrap_or_else(|e| e.into_inner());
+    load.cpu.sample();
+    let cpu = load.cpu.total_pct;
+    let core_max = load.cpu.cores_pct.iter().copied().fold(0.0f32, f32::max);
+    let host = super::host();
+    let sensors = host.map_or_else(stats::Sensors::default, |h| {
+        // SAFETY: a plain query of the device.
+        stats::sensors(unsafe { h.device.GetAdapterLuid() })
+    });
+    let memory = stats::memory();
+    let [read, written] = stats::disk();
+    let now = Instant::now();
+    let totals = [read, written, memory.faults];
+    let rates = match load.before.replace((now, totals)) {
+        Some((at, was)) => {
+            let seconds = now.duration_since(at).as_secs_f64().max(0.001);
+            [0, 1, 2].map(|i| totals[i].saturating_sub(was[i]) as f64 / seconds)
+        }
+        None => [0.0; 3],
+    };
+    drop(load);
+    let mb = |bytes: u64| bytes >> 20;
+    let vram = host.and_then(|h| h.video_memory());
+    let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".to_owned());
+    tracing::info!(
+        "system load: cpu={cpu:.1} cpu_core_max={core_max:.1} gpu_temp={} gpu_mhz={} vram_mhz={} gpu_fan_rpm={} gpu_power={} \
+         vram_used_mb={} vram_budget_mb={} shared_used_mb={} proc_ram_mb={} proc_private_mb={} pc_ram_free_mb={} pc_ram_mb={} \
+         pc_commit_mb={} pc_commit_limit_mb={} disk_read_mbs={:.1} disk_write_mbs={:.1} faults_s={:.0}",
+        or_dash(sensors.celsius.map(|v| format!("{v:.1}"))),
+        or_dash(sensors.core_mhz.map(|v| v.to_string())),
+        or_dash(sensors.memory_mhz.map(|v| v.to_string())),
+        or_dash(sensors.fan_rpm.map(|v| v.to_string())),
+        or_dash(sensors.power.map(|v| format!("{v:.1}"))),
+        or_dash(vram.map(|v| mb(v[1]).to_string())),
+        or_dash(vram.map(|v| mb(v[0]).to_string())),
+        or_dash(vram.map(|v| mb(v[3]).to_string())),
+        mb(memory.working),
+        mb(memory.private),
+        mb(memory.available),
+        mb(memory.total),
+        mb(memory.commit),
+        mb(memory.commit_limit),
+        rates[0] / 1e6,
+        rates[1] / 1e6,
+        rates[2],
+    );
+}
+
 /// How busy a core was between two reads of its (idle, kernel + user)
 /// counters, in percent. A core's counters can step back between two
 /// reads (seen on a Ryzen 7 7700): that reads as idle rather than making

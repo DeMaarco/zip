@@ -50,7 +50,7 @@ mod windows;
 
 #[cfg(windows)]
 pub use crash::{
-    forget_image_name, locate, log_crash, log_crashes_to, name_image, note_title_output,
+    crash_log_is_stderr, forget_image_name, locate, log_crash, log_crashes_to, name_image, note_title_output,
     report_crashes, report_unhandled,
 };
 #[cfg(all(windows, feature = "diagnostics"))]

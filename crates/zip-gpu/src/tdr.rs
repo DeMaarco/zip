@@ -8,7 +8,7 @@
 //! names them; raising `TdrDelay` is what gives slow frames room.
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
 
 /// Where Windows keeps the values.
 const KEY: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
@@ -73,6 +73,63 @@ fn dword(name: &str) -> Option<u32> {
         )
     };
     (status == ERROR_SUCCESS).then_some(value)
+}
+
+/// Windows as the run log's system line names it: `Windows 11 Pro 24H2
+/// (26100.4351)`, from `CurrentVersion` in the registry (what is missing is
+/// left out; `-` if nothing is there).
+pub(crate) fn windows_version() -> String {
+    const VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let text = |name: &str| -> Option<String> {
+        let (key, name) = (wide(VERSION), wide(name));
+        let mut buf = [0u16; 128];
+        let mut size = size_of_val(&buf) as u32;
+        // SAFETY: NUL-terminated names that outlive the call, and a buffer
+        // of `size` bytes for the answer.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        (status == ERROR_SUCCESS && len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
+    };
+    let dword = |name: &str| -> Option<u32> {
+        let (key, name) = (wide(VERSION), wide(name));
+        let mut value = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        // SAFETY: as in [`dword`].
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut value).cast(),
+                &mut size,
+            )
+        };
+        (status == ERROR_SUCCESS).then_some(value)
+    };
+    let build = text("CurrentBuild");
+    // (The product name still says Windows 10 on 11: the build tells them apart.)
+    let product = text("ProductName").map(|p| match build.as_deref().and_then(|b| b.parse::<u32>().ok()) {
+        Some(b) if b >= 22000 => p.replace("Windows 10", "Windows 11"),
+        _ => p,
+    });
+    let mut out = [product, text("DisplayVersion")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    if let Some(build) = build {
+        let ubr = dword("UBR").map_or_else(String::new, |u| format!(".{u}"));
+        out = format!("{out} ({build}{ubr})").trim().to_owned();
+    }
+    if out.is_empty() { "-".to_owned() } else { out }
 }
 
 fn wide(s: &str) -> Vec<u16> {

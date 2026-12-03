@@ -240,6 +240,8 @@ fn main() -> Result<()> {
     zip_core::logging::init("info");
     // First in the log, so a run's log says which build made it.
     tracing::info!(version = env!("CARGO_PKG_VERSION"), commit = env!("ZIP_COMMIT"), "zip");
+    // What the launcher (or whoever started it) asked for, all in one line.
+    tracing::info!("run settings: {}", zip_core::logging::settings_line());
     // The audio recorder `run` starts for `ZIP_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if zip_hle::modules::audio::capture::child() {

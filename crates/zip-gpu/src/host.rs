@@ -1322,7 +1322,8 @@ fn card_clock_watch(clock: &'static CardClock) {
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// Also gives its figures (ms per frame: idle, idle behind us, stood waiting).
+fn card_clock_line(frames: f64, ms: f64) -> [f64; 3] {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -1330,6 +1331,7 @@ fn card_clock_line(frames: f64, ms: f64) {
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    [idle, behind, stood]
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -10701,8 +10703,13 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// The upper ends (ms) of the frame-time histogram of the pacing line, the
+/// last bin open: 200+ fps, 125, 100, 83, 71, 60, 50, 40, 30, 25, 20, 15,
+/// 10, 6.7, 4 fps and slower. (The panel `zip-logs` reads them in this order.)
+const PACING_BINS_MS: [f64; 15] = [5.0, 8.0, 10.0, 12.0, 14.0, 16.7, 20.0, 25.0, 33.4, 40.0, 50.0, 66.7, 100.0, 150.0, 250.0];
+
 /// Per-frame present-to-present stability summary (avg / p50 / p95 / p99 / 1% low / max / spikes).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct FramePacingStats {
     count: usize,
     avg_ms: f64,
@@ -10713,6 +10720,22 @@ struct FramePacingStats {
     max_ms: f64,
     spikes_50: usize,
     spikes_100: usize,
+    min_ms: f64,
+    p90_ms: f64,
+    p999_ms: f64,
+    /// The mean of the slowest 0.1 % (at least one frame).
+    low01_ms: f64,
+    /// Standard deviation of the frame times.
+    sd_ms: f64,
+    /// Mean change from one frame's time to the next's: what is felt as
+    /// uneven pacing even at a good average.
+    jitter_ms: f64,
+    spikes_25: usize,
+    /// Frames over twice the window's median and 8 ms more than it: hitches
+    /// against the window's own rhythm, whatever the frame rate.
+    stutters: usize,
+    /// Frames per bin of [`PACING_BINS_MS`] (one more: the open bin).
+    hist: [u32; PACING_BINS_MS.len() + 1],
 }
 
 impl FramePacingStats {
@@ -10733,10 +10756,25 @@ impl FramePacingStats {
         let p95_ms = pct(0.95);
         let p99_ms = pct(0.99);
         let max_ms = sorted[n - 1];
-        let slow_n = ((n as f64 * 0.01).ceil() as usize).max(1).min(n);
-        let low1_ms = sorted[n - slow_n..].iter().sum::<f64>() / slow_n as f64;
+        let slowest = |share: f64| {
+            let slow_n = ((n as f64 * share).ceil() as usize).max(1).min(n);
+            sorted[n - slow_n..].iter().sum::<f64>() / slow_n as f64
+        };
+        let low1_ms = slowest(0.01);
         let spikes_50 = sorted.iter().filter(|&&v| v > 50.0).count();
         let spikes_100 = sorted.iter().filter(|&&v| v > 100.0).count();
+        let variance = sorted.iter().map(|v| (v - avg_ms) * (v - avg_ms)).sum::<f64>() / n as f64;
+        let jitter_ms = if n > 1 {
+            samples.windows(2).map(|w| f64::from((w[1] - w[0]).abs())).sum::<f64>() / (n - 1) as f64
+        } else {
+            0.0
+        };
+        let hitch = (p50_ms * 2.0).max(p50_ms + 8.0);
+        let mut hist = [0u32; PACING_BINS_MS.len() + 1];
+        for &v in &sorted {
+            let bin = PACING_BINS_MS.iter().position(|&end| v < end).unwrap_or(PACING_BINS_MS.len());
+            hist[bin] += 1;
+        }
         Some(Self {
             count: n,
             avg_ms,
@@ -10747,8 +10785,174 @@ impl FramePacingStats {
             max_ms,
             spikes_50,
             spikes_100,
+            min_ms: sorted[0],
+            p90_ms: pct(0.90),
+            p999_ms: pct(0.999),
+            low01_ms: slowest(0.001),
+            sd_ms: variance.sqrt(),
+            jitter_ms,
+            spikes_25: sorted.iter().filter(|&&v| v > 25.0).count(),
+            stutters: sorted.iter().filter(|&&v| v > hitch).count(),
+            hist,
         })
     }
+
+    /// What the pacing line adds after the fields it always had (the panel
+    /// reads both): `key=value`, times in ms.
+    fn more(&self) -> String {
+        let fps = |ms: f64| if ms > 0.0 { 1000.0 / ms } else { 0.0 };
+        let hist: Vec<String> = self.hist.iter().map(u32::to_string).collect();
+        format!(
+            "min={:.2} p90={:.2} p999={:.2} low01={:.2} low01fps={:.1} sd={:.2} jitter={:.2} spikes25={} stutters={} hist={}",
+            self.min_ms,
+            self.p90_ms,
+            self.p999_ms,
+            self.low01_ms,
+            fps(self.low01_ms),
+            self.sd_ms,
+            self.jitter_ms,
+            self.spikes_25,
+            self.stutters,
+            hist.join(","),
+        )
+    }
+}
+
+/// The frame meter's per-second figures, summed for the latency line of the
+/// pacing line's 5 s ([`latency_line`]): frames, and in milliseconds over all
+/// of them: the frames' time, preparing submissions on the CPU, waiting in
+/// them for the GPU, title memory copies, texture refreshes, copying back,
+/// the card with nothing of ours queued, of that while the submitting thread
+/// worked, and that thread standing waiting for the card.
+static LATENCY: Mutex<[f64; 10]> = Mutex::new([0.0; 10]);
+
+/// Adds one second of the meter (`per_frame`: the figures after `frames`
+/// in [`LATENCY`]'s order, each per frame).
+fn latency_add(frames: f64, per_frame: [f64; 9]) {
+    let mut sums = LATENCY.lock().unwrap_or_else(|e| e.into_inner());
+    sums[0] += frames;
+    for (sum, value) in sums[1..].iter_mut().zip(per_frame) {
+        *sum += value * frames;
+    }
+}
+
+/// The swap chain's `Present` calls since the last latency line: their
+/// count, microseconds in all, and the longest.
+static PRESENT_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn note_present_call(took: std::time::Duration) {
+    let us = took.as_micros() as u64;
+    PRESENT_CALLS[0].fetch_add(1, Ordering::Relaxed);
+    PRESENT_CALLS[1].fetch_add(us, Ordering::Relaxed);
+    PRESENT_CALLS[2].fetch_max(us, Ordering::Relaxed);
+}
+
+/// From a frame's `Present` to the display's refresh that showed it, as
+/// DXGI's frame statistics tell (`SyncQPCTime` of the present counted): the
+/// time the frame waited in the queue and for the scan-out. Kept per present
+/// (QPC ticks at the call), read after each present; summed for the
+/// latency line as count, microseconds in all, the longest.
+struct DisplayLatency {
+    /// (present count, QPC ticks when it was called), newest last.
+    sent: std::collections::VecDeque<(u32, i64)>,
+    last_seen: u32,
+}
+
+static DISPLAY: Mutex<DisplayLatency> =
+    Mutex::new(DisplayLatency { sent: std::collections::VecDeque::new(), last_seen: 0 });
+static DISPLAY_SUMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn qpc() -> (i64, i64) {
+    let (mut now, mut per_second) = (0i64, 0i64);
+    // SAFETY: plain queries into our variables.
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now);
+        windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut per_second);
+    }
+    (now, per_second.max(1))
+}
+
+/// After a present the swap chain took, at `called` (QPC ticks).
+fn note_display_latency(chain: &IDXGISwapChain3, called: i64) {
+    let mut d = DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain queries of a live swap chain; errors (a swap chain that
+    // keeps no statistics, a disjoint stretch) only skip a sample.
+    if let Ok(count) = unsafe { chain.GetLastPresentCount() } {
+        if d.sent.len() == 64 {
+            d.sent.pop_front();
+        }
+        d.sent.push_back((count, called));
+    }
+    let mut stats = DXGI_FRAME_STATISTICS::default();
+    if unsafe { chain.GetFrameStatistics(&mut stats) }.is_err() || stats.PresentCount == d.last_seen || stats.SyncQPCTime == 0 {
+        return;
+    }
+    d.last_seen = stats.PresentCount;
+    let Some(&(_, at)) = d.sent.iter().find(|(count, _)| *count == stats.PresentCount) else { return };
+    let (_, per_second) = qpc();
+    let ticks = stats.SyncQPCTime - at;
+    // (Less than nothing or over a second: a statistic of another present.)
+    if !(0..per_second).contains(&ticks) {
+        return;
+    }
+    let us = (ticks as f64 * 1e6 / per_second as f64) as u64;
+    DISPLAY_SUMS[0].fetch_add(1, Ordering::Relaxed);
+    DISPLAY_SUMS[1].fetch_add(us, Ordering::Relaxed);
+    DISPLAY_SUMS[2].fetch_max(us, Ordering::Relaxed);
+}
+
+/// The latency line, every 5 s with the pacing line: per frame, in ms, where
+/// a frame's time goes on the CPU and the GPU, the `Present` call and the
+/// display's queue. `key=value`, read by the panel `zip-logs`.
+fn latency_line(frame_avg_ms: f64) {
+    let sums = std::mem::replace(&mut *LATENCY.lock().unwrap_or_else(|e| e.into_inner()), [0.0; 10]);
+    let frames = sums[0].max(1.0);
+    let [frame, cpu, submit_wait, copies, textures, back, idle, behind, stood] =
+        [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| sums[i] / frames);
+    let frame = if sums[0] > 0.0 { frame } else { frame_avg_ms };
+    let gpu_busy = (frame - idle).max(0.0);
+    let calls = PRESENT_CALLS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    let present = calls[1] as f64 / 1000.0 / calls[0].max(1) as f64;
+    let shown = DISPLAY_SUMS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    let display = if shown[0] > 0 { format!("{:.2}", shown[1] as f64 / 1000.0 / shown[0] as f64) } else { "-".to_owned() };
+    let display_max = if shown[0] > 0 { format!("{:.2}", shown[2] as f64 / 1000.0) } else { "-".to_owned() };
+    tracing::info!(
+        "frame latency: frame={frame:.2} cpu={cpu:.2} copies={copies:.2} textures={textures:.2} copyback={back:.2} \
+         gpu_busy={gpu_busy:.2} gpu_idle={idle:.2} gpu_idle_behind_cpu={behind:.2} cpu_wait_gpu={stood:.2} \
+         submit_wait={submit_wait:.2} present={present:.2} present_max={:.2} display={display} display_max={display_max} \
+         shaders_making={} (ms per frame)",
+        calls[2] as f64 / 1000.0,
+        crate::pipeline::making(),
+    );
+}
+
+/// Once, with the first pacing line: what the run plays on, in one line
+/// (`key="value"`) for the panel `zip-logs`: processor, memory, system,
+/// driver, display.
+fn system_line() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let (cpu, threads, ram) = panel::machine();
+        let driver = host().map_or(0, Host::driver);
+        let driver = if driver > 0 {
+            let d = driver as u64;
+            format!("{}.{}.{}.{}", d >> 48, (d >> 32) & 0xffff, (d >> 16) & 0xffff, d & 0xffff)
+        } else {
+            "-".to_owned()
+        };
+        let refresh = {
+            use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+            let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+            // SAFETY: the primary display's current mode into a sized structure.
+            let ok = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool();
+            if ok { format!("{}x{}@{}", mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency) } else { "-".to_owned() }
+        };
+        let total_mb = ram_sample().map_or(0, |s| s.4 >> 20);
+        tracing::info!(
+            "system: cpu=\"{cpu}\" threads={threads} ram=\"{ram}\" ram_mb={total_mb} os=\"{}\" driver={driver} display={refresh}",
+            crate::tdr::windows_version(),
+        );
+    });
 }
 
 struct FramePacing {
@@ -10807,8 +11011,9 @@ impl FramePacing {
                 if let Some(s) = FramePacingStats::compute(&batch) {
                     let avg_fps = if s.avg_ms > 0.0 { 1000.0 / s.avg_ms } else { 0.0 };
                     let low1_fps = if s.low1_ms > 0.0 { 1000.0 / s.low1_ms } else { 0.0 };
+                    system_line();
                     tracing::info!(
-                        "present pacing: n={} avg={:.2} ms ({:.1} fps) p50={:.2} ms p95={:.2} ms p99={:.2} ms 1%low={:.2} ms ({:.1} fps) max={:.2} ms spikes50={} spikes100={}",
+                        "present pacing: n={} avg={:.2} ms ({:.1} fps) p50={:.2} ms p95={:.2} ms p99={:.2} ms 1%low={:.2} ms ({:.1} fps) max={:.2} ms spikes50={} spikes100={} {}",
                         s.count,
                         s.avg_ms,
                         avg_fps,
@@ -10820,7 +11025,10 @@ impl FramePacing {
                         s.max_ms,
                         s.spikes_50,
                         s.spikes_100,
+                        s.more(),
                     );
+                    latency_line(s.avg_ms);
+                    panel::load_line();
                 }
             });
         }
@@ -10963,7 +11171,8 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
-            card_clock_line(frames, ms);
+            let [idle, behind, stood] = card_clock_line(frames, ms);
+            latency_add(frames, [ms, cpu, gpu, copy_ms, texture_ms, back_ms, idle, behind, stood]);
             upq::line(frames);
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
@@ -11290,6 +11499,24 @@ mod present_status_tests {
         assert!((s.max_ms - 150.0).abs() < 1e-6);
         assert_eq!(s.spikes_50, 5);
         assert_eq!(s.spikes_100, 2);
+        // The fields the panel reads after those.
+        assert!((s.min_ms - 30.0).abs() < 1e-6);
+        assert!((s.p90_ms - 30.0).abs() < 1e-6);
+        assert!((s.p999_ms - 150.0).abs() < 1e-6);
+        assert!((s.low01_ms - 150.0).abs() < 1e-6);
+        // (Every frame here is slower than 25 ms.)
+        assert_eq!(s.spikes_25, 100);
+        // Over 2 x 30 ms and 30 + 8: 70, 110 and 150.
+        assert_eq!(s.stutters, 3);
+        assert_eq!(s.hist.iter().sum::<u32>(), 100);
+        // 30 ms: below 33.4, the ninth bin; 150 ms: the 250 ms bin.
+        assert_eq!(s.hist[8], 95);
+        assert_eq!(s.hist[14], 1);
+        // In order: 94 steps of 0, then 25, 5, 10, 40, 40.
+        assert!((s.jitter_ms - 120.0 / 99.0).abs() < 1e-4, "{}", s.jitter_ms);
+        let more = s.more();
+        assert!(more.starts_with("min=30.00 p90=30.00 p999=150.00 low01=150.00 low01fps=6.7 "), "{more}");
+        assert!(more.ends_with(" spikes25=100 stutters=3 hist=0,0,0,0,0,0,0,0,95,0,0,2,1,1,1,0"), "{more}");
     }
 }
 
@@ -11631,6 +11858,10 @@ impl Host {
             // With ZIP_ALLOW_TEARING=1 (and VSync off), present without
             // 60 Hz VSync quantization so frame-gen does not drop 30 -> 20 -> 15.
             let vsync = vsync_asked().unwrap_or(generated && !p.tearing);
+            // How long `Present` holds this thread, and when it was called
+            // (for the time to the display: [`note_display_latency`]).
+            let called = std::time::Instant::now();
+            let called_qpc = qpc().0;
             let mut status = if p.tearing && !vsync {
                 p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING)
             } else {
@@ -11641,6 +11872,10 @@ impl Host {
                 tracing::warn!("swap chain refused DXGI_PRESENT_ALLOW_TEARING; falling back to Present(0, 0)");
                 p.tearing = false;
                 status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
+            note_present_call(called.elapsed());
+            if status == windows::Win32::Foundation::S_OK {
+                note_display_latency(&p.swap_chain, called_qpc);
             }
             if generated && let Some(fg) = &mut p.framegen {
                 if status.is_ok() {

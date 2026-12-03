@@ -22,9 +22,12 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts `command`, its output in `console` (made anew).
+    /// Starts `command`, its output in `console` (made anew). It is written
+    /// to for appending: the run log is this file too (`ZIP_LOG_SHARED`), and
+    /// `zip`'s own handles to it append, so no one writes over another.
     pub fn start(mut command: Command, console: &Path, send: Option<SendLog>) -> std::io::Result<Self> {
-        let out = File::create(console)?;
+        File::create(console)?;
+        let out = std::fs::OpenOptions::new().append(true).open(console)?;
         command.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
         crate::preload::no_window(&mut command);
         let mut child = command.spawn()?;
