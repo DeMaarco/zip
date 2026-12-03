@@ -155,7 +155,11 @@ impl Preload {
         let pid = Arc::new(AtomicU32::new(0));
         let steps = [
             Step { phase: Phase::Shaders, args: vec!["shaders".into(), crate::launcher::display(game_dir)] },
-            Step { phase: Phase::Pipelines, args: vec!["warm".into()] },
+            // Only the pipelines earlier runs drew with (some 2,000), not the
+            // 84,000 the title creates: those take hours and the title never
+            // draws with most of them. `zip warm` ends by storing them in the
+            // pipeline library, so that the run loads them.
+            Step { phase: Phase::Pipelines, args: vec!["warm".into(), "--used".into()] },
         ];
         let make = {
             let (zip, root) = (zip.to_path_buf(), root.to_path_buf());

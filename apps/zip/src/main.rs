@@ -147,6 +147,10 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (The last process it starts: the pipelines earlier runs drew
+        /// with, stored in the pipeline library the runs load from.)
+        #[arg(long, hide = true)]
+        store: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -282,11 +286,11 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => {
+        Command::Warm { jobs, limit, again, used, these, store } => {
             if these.is_none() {
                 configure_amd_driver_cache(true);
             }
-            warm::run(jobs, limit, again, used, these)
+            warm::run(jobs, limit, again, used, these, store)
         }
         Command::Run {
             exe,

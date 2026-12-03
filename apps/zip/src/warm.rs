@@ -53,10 +53,20 @@ fn select_pipelines(
     all
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    these: Option<String>,
+    store: bool,
+) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
+    }
+    if store {
+        return store_used(&dir);
     }
     let began = Instant::now();
     zip_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -91,9 +101,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
-    // Nothing to do (a new install has no pipeline book yet): not an error,
-    // the launcher runs this before every start.
+    // Nothing to make (a new install has no pipeline book yet, or all are
+    // made): not an error, the launcher runs this before every start. The
+    // library may still lack them (a run after a translator change).
     if all.is_empty() {
+        start_store();
         return Ok(());
     }
     let state =Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
@@ -137,6 +149,84 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         at(0.99),
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
+    );
+    start_store();
+    Ok(())
+}
+
+/// Stores the pipelines earlier runs drew with in the pipeline library, in
+/// a process of its own (`--store`) at normal priority: made above, they
+/// were only in the driver's cache, and a run creates every pipeline that
+/// its library lacks while the title loads. Its lines are passed on. A
+/// process that fails (the driver's compiler ended it) costs this step only:
+/// the runs make what it did not store, as before.
+fn start_store() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let child = Command::new(&exe)
+        .args(["warm", "--store"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            println!("the pipelines were not stored in the library: {e}");
+            return;
+        }
+    };
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            println!("{line}");
+        }
+    }
+    match child.wait() {
+        Ok(status) if status.success() => {}
+        Ok(status) => println!("the pipelines were not all stored in the library ({status})"),
+        Err(e) => println!("the pipelines were not all stored in the library: {e}"),
+    }
+}
+
+/// What the `--store` process does: the pipelines of `early-pipelines.txt`
+/// that the book has and that are not bad, made with the library open (see
+/// `known::store`), and the library saved.
+fn store_used(dir: &Path) -> Result<()> {
+    let began = Instant::now();
+    let cfg = zip_core::Config::load()?;
+    zip_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    let fingerprint = known::fingerprint();
+    let keys = known::keys(dir);
+    let bad: HashSet<String> = if known::bad_list_disabled() {
+        HashSet::new()
+    } else {
+        known::parse_bad_keys(&std::fs::read_to_string(dir.join(known::WARM_BAD_FILE)).unwrap_or_default(), &fingerprint)
+    };
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let early: HashSet<&str> = early.lines().collect();
+    let mut seen = HashSet::new();
+    let which: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            early.contains(key) && !bad.contains(key) && seen.insert(key)
+        })
+        .collect();
+    println!("{} pipelines to store in the library", which.len());
+    if which.is_empty() {
+        return Ok(());
+    }
+    let (mut count, mut stored) = (0usize, 0usize);
+    known::store(dir, &which, |_, came| {
+        let Some((_, there)) = came else { return };
+        count += 1;
+        stored += usize::from(there);
+        if count.is_multiple_of(crate::translate::progress_every()) {
+            println!("{count} of {}, {:.0} s", which.len(), began.elapsed().as_secs_f64());
+        }
+    });
+    println!(
+        "{count} of {}, {:.0} s: {stored} in the pipeline library",
+        which.len(),
+        began.elapsed().as_secs_f64()
     );
     Ok(())
 }

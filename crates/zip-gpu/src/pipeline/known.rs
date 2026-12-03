@@ -372,6 +372,23 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     None
 }
 
+/// Makes those of `which` as [`make`] does, but with the pipeline library of
+/// `dir` open, and saves it: what [`make`] left in the driver's cache only is
+/// then in the library the runs open, and a run loads them instead of
+/// creating them anew (a driver's cache hit is still a create, made by the
+/// workers while the title loads). Those already in the library are loaded,
+/// not made again. One the host refuses is passed over. Not while a run has
+/// the library open: two processes would save it over each other.
+pub fn store(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+    super::library::use_pipeline_cache(dir.to_path_buf());
+    let mut rest = which;
+    while let Some(stopped) = make(dir, rest, &mut each) {
+        each(stopped, Some((0.0, false)));
+        let after = rest.iter().position(|&n| n == stopped).map_or(rest.len(), |at| at + 1);
+        rest = &rest[after..];
+    }
+    super::library::save(true);
+}
 
 #[allow(clippy::type_complexity)]
 fn parse(
