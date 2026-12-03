@@ -514,10 +514,10 @@ impl<'a> Tracer<'a> {
                 }
                 for inst in &block.insts {
                     for (k, &(_, v)) in inst.writes.iter().enumerate() {
-                        let new = match copy_source(inst, k).or_else(|| self.restored(inst)) {
+                        let new = match copy_source(inst, k).or_else(|| self.restored(inst, &o)) {
                             Some(Moved::Const(c)) => Some(Term::Const(c)),
                             Some(Moved::Value(s)) => o[s.0 as usize],
-                            None => Some(Term::Value(v)),
+                            None => self.swapped(inst, k, &o).or(Some(Term::Value(v))),
                         };
                         if new.is_some() && new != o[v.0 as usize] {
                             o[v.0 as usize] = new;
@@ -538,6 +538,53 @@ impl<'a> Tracer<'a> {
             offset: 0,
             what: "copies that do not settle",
         })
+    }
+
+    /// The scalar values dword `k` of an exclusive or's result is made of.
+    fn xor_operands(&self, inst: &Inst, k: usize) -> Option<[Value; 2]> {
+        let dwords = match inst.name() {
+            "s_xor_b32" => 1,
+            "s_xor_b64" => 2,
+            _ => return None,
+        };
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        let read = |op: &Operand| match *op {
+            Operand::Scalar { code, .. } if code != NULL && k < dwords => inst.read(Reg::S(code + k as u8)),
+            _ => None,
+        };
+        Some([read(src.first()?)?, read(src.get(1)?)?])
+    }
+
+    /// What dword `k` of `inst`'s result copies when `inst` is a step of an
+    /// exchange by exclusive or (`a ^= b; b ^= a; a ^= b`, as the console
+    /// compiler swaps two registers when it has none to spare): `x ^ y`
+    /// where `x` is itself `p ^ q` and `y` is what `q` (or `p`) is, is what
+    /// `p` (or `q`) is. `o` holds the origins so far.
+    fn swapped(&self, inst: &Inst, k: usize, o: &[Option<Term>]) -> Option<Term> {
+        let [a, b] = self.xor_operands(inst, k)?;
+        for (x, y) in [(a, b), (b, a)] {
+            let Some(site) = self.defs[x.0 as usize] else {
+                continue;
+            };
+            let made = self.inst(site);
+            let Some(dword) = made.writes.iter().position(|w| w.1 == x) else {
+                continue;
+            };
+            let Some([p, q]) = self.xor_operands(made, dword) else {
+                continue;
+            };
+            let of = |v: Value| o[v.0 as usize];
+            let Some(y) = of(y) else { continue };
+            if of(q) == Some(y) {
+                return of(p);
+            }
+            if of(p) == Some(y) {
+                return of(q);
+            }
+        }
+        None
     }
 
     /// Whether some lane can satisfy all of `conditions` ([`Bools::meet`]).
@@ -983,6 +1030,7 @@ impl<'a> Tracer<'a> {
         let dynamic = s.dynamic.or(extra.dynamic);
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
+            && !(dynamic.is_some() && high.is_none() && self.carry_alone(hi, lo))
         {
             return Err("an address with an untracked high half");
         }
@@ -991,6 +1039,36 @@ impl<'a> Tracer<'a> {
             offset: s.offset.wrapping_add(extra.offset),
             dynamic: s.dynamic.or(extra.dynamic),
         })
+    }
+
+    /// `hi` is the carry of the addition that made `lo` and nothing else:
+    /// `s_add_u32 lo, base, index` then `s_add_u32 hi, 0, src_scc`, as the
+    /// console compiler writes the address of a descriptor it picks from a
+    /// heap by an index it computes. The base's own high half is 0 there (a
+    /// table's or a heap's 32-bit address), so this is that plus the carry,
+    /// as [`Self::high_half`] has it with `s_addc_u32`.
+    fn carry_alone(&self, hi: Term, lo: Term) -> bool {
+        const SRC_SCC: u8 = 253;
+        let (Term::Value(hi), Term::Value(lo)) = (hi, lo) else {
+            return false;
+        };
+        let (Some(inst), Some(sum)) = (self.def(hi), self.def(lo)) else {
+            return false;
+        };
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return false;
+        };
+        let zero = |o: &Operand| self.term(inst, o) == Some(Term::Const(0));
+        let scc = |o: &Operand| matches!(o, Operand::Const(SRC_SCC));
+        let (Some(a), Some(b)) = (src.first(), src.get(1)) else {
+            return false;
+        };
+        inst.name() == "s_add_u32"
+            && inst.writes.first().is_some_and(|w| w.1 == hi)
+            && (zero(a) && scc(b) || scc(a) && zero(b))
+            && sum.name() == "s_add_u32"
+            && sum.writes.first().is_some_and(|w| w.1 == lo)
+            && inst.read(Reg::Scc).is_some_and(|c| sum.writes.iter().any(|w| w.0 == Reg::Scc && w.1 == c))
     }
 
     /// `hi` is `high` (0 for a table), possibly plus a carry.
@@ -1124,7 +1202,12 @@ impl<'a> Tracer<'a> {
             .ok_or("a descriptor not in SGPRs")?;
         // A byte access through a buffer descriptor made raw reads what the
         // descriptor's view does with a raw host view (Zip upstream 0b35b7f).
-        if !inst.name().contains("format")
+        // So does a load in a format the instruction names
+        // (`tbuffer_load_format_*`): lowering reads the bytes at its offset
+        // through a raw view and takes them in that format. A load in the
+        // view's own format (`buffer_load_format_*`) is no byte access.
+        let by_view_format = inst.name().contains("format") && !inst.name().starts_with("tbuffer_load_format_");
+        if !by_view_format
             && let Some(raw) = self.made_raw(&words)
         {
             words = raw.to_vec();
@@ -2301,7 +2384,11 @@ enum Moved {
 impl Tracer<'_> {
     /// For `v_readlane_b32` of a constant lane: the SGPR spilled to that
     /// lane, found by following the VGPR's `v_writelane_b32` writes.
-    fn restored(&self, inst: &Inst) -> Option<Moved> {
+    ///
+    /// `o` holds the origins found so far: where paths meet, the lane holds
+    /// one thing if what each path parked there has one origin (the console
+    /// compiler parks a copy of the same dword on either side of a branch).
+    fn restored(&self, inst: &Inst, o: &[Option<Term>]) -> Option<Moved> {
         let Fields::Valu(v) = &inst.fields else {
             return None;
         };
@@ -2311,14 +2398,29 @@ impl Tracer<'_> {
         let [Operand::Vector { reg, .. }, lane] = v.src[..] else {
             return None;
         };
-        self.spilled(inst.read(Reg::V(reg))?, lane_of(lane)?, &mut Vec::new())
+        self.spilled(inst.read(Reg::V(reg))?, lane_of(lane)?, &mut Vec::new(), o)
             .ok()
             .flatten()
     }
 
     /// What lane `lane` of VGPR value `v` holds: `Ok(None)` for a phi in
     /// `seen` (already being resolved), `Err` if not a spilled SGPR.
-    fn spilled(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Result<Option<Moved>, ()> {
+    fn spilled(
+        &self,
+        v: Value,
+        lane: u32,
+        seen: &mut Vec<Value>,
+        o: &[Option<Term>],
+    ) -> Result<Option<Moved>, ()> {
+        // What a parked value is, as far as is known.
+        let origin = |m: Moved| match m {
+            Moved::Value(x) => match o[x.0 as usize] {
+                Some(Term::Const(c)) => Moved::Const(c),
+                Some(Term::Value(y)) => Moved::Value(y),
+                None => m,
+            },
+            c => c,
+        };
         if let Some((b, i)) = self.phis[v.0 as usize] {
             if seen.contains(&v) {
                 return Ok(None);
@@ -2326,7 +2428,8 @@ impl Tracer<'_> {
             seen.push(v);
             let mut found = None;
             for &a in &self.p.blocks[b].phis[i].args {
-                if let Some(m) = self.spilled(a, lane, seen)? {
+                if let Some(m) = self.spilled(a, lane, seen, o)? {
+                    let m = origin(m);
                     if found.is_some_and(|f| f != m) {
                         return Err(());
                     }
@@ -2346,7 +2449,7 @@ impl Tracer<'_> {
             return Err(());
         }
         if lane_of(*at).ok_or(())? != lane {
-            return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
+            return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen, o);
         }
         match *value {
             Operand::Scalar { code, .. } if code != NULL => {
@@ -2383,6 +2486,13 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
     if let ("s_bfm_b32", 0, [Operand::Const(w), Operand::Const(at)]) = (inst.name(), k, &src[..]) {
         let (w, at) = (inline(*w)? & 31, inline(*at)? & 31);
         return Some(Moved::Const(((1u32 << w) - 1) << at));
+    }
+    // The 64-bit one, as the console compiler makes the first two words of
+    // an immediate sampler (`s_bfm_b64 s[12:13], 2, 54`).
+    if let ("s_bfm_b64", 0 | 1, [Operand::Const(w), Operand::Const(at)]) = (inst.name(), k, &src[..]) {
+        let (w, at) = (inline(*w)? & 63, inline(*at)? & 63);
+        let mask = ((1u64 << w) - 1) << at;
+        return Some(Moved::Const((mask >> (32 * k)) as u32));
     }
     let src = src.first()?;
     match (inst.name(), *src) {
@@ -2907,6 +3017,125 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(r.scalar, [((0, 2), at(0, 0)), ((0, 3), at(0, 0x10))]);
+    }
+
+    /// A load in a format the instruction names reads bytes through the
+    /// descriptor, so one made raw is the loaded one there too (the compute
+    /// programs a title hands over as parts read their buffers so).
+    #[test]
+    fn a_descriptor_made_raw_is_the_loaded_one_for_a_load_in_a_named_format() {
+        let words = |mask: u32| -> Vec<u8> {
+            [
+                0xBE88_0304, // s_mov_b32 s8, s4
+                0xBE89_0380, // s_mov_b32 s9, 0
+                0xF408_0204,
+                0xFA00_0160, // s_load_dwordx4 s[8:11], s[8:9], 0x160
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x938C_FF09,
+                0x000E_0010, // s_bfe_u32 s12, s9, 0x000e0010
+                0x848C_810C, // s_max_u32 s12, s12, 1
+                0x8709_FF09,
+                mask, // s_and_b32 s9, s9, mask
+                0x870B_FF0B,
+                0xCFFF_FFFF, // s_and_b32 s11, s11, 0xcfffffff
+                0x930A_0C0A, // s_mul_i32 s10, s10, s12
+                0x880B_FF0B,
+                0x3000_0000, // s_or_b32 s11, s11, 0x30000000
+                0xE9C3_1000,
+                0x8002_0007, // tbuffer_load_format_xyzw v[0:3], v7, s[8:11], 0 offen format:[BUF_FMT_8_8_8_8_UNORM]
+                S_ENDPGM,
+            ]
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect()
+        };
+        let run = |mask| {
+            let p = crate::ir::build(&words(mask), false, 256).unwrap();
+            track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref())
+        };
+        assert!(run(0xC000_FFFF).is_ok());
+        assert_eq!(
+            run(0xC000_FFFE).unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 0x3c,
+                what: "a descriptor changed after loading"
+            }
+        );
+    }
+
+    /// Two registers exchanged by exclusive or hold each other's values: a
+    /// descriptor that went through the exchange is still the loaded one.
+    #[test]
+    fn registers_exchanged_by_exclusive_or_hold_each_other() {
+        let words = |third: u32| -> Vec<u8> {
+            [
+                0xBE88_0304, // s_mov_b32 s8, s4
+                0xBE89_0380, // s_mov_b32 s9, 0
+                0xF408_0204,
+                0xFA00_0160, // s_load_dwordx4 s[8:11], s[8:9], 0x160
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0x8908_1408, // s_xor_b32 s8, s8, s20
+                0x8914_1408, // s_xor_b32 s20, s8, s20
+                third,       // s_xor_b32 s8, s8, s20
+                0xBE88_0314, // s_mov_b32 s8, s20
+                0xE078_1000,
+                0x8002_0007, // buffer_store_dwordx4 v[0:3], v7, s[8:11], 0 offen
+                S_ENDPGM,
+            ]
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect()
+        };
+        let run = |third| {
+            let p = crate::ir::build(&words(third), false, 256).unwrap();
+            track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref())
+        };
+        // After the exchange s20 holds the descriptor's first dword.
+        assert!(run(0x8908_1408).is_ok());
+        // s_xor_b32 s20, s20, s21 in place of the last step: s20 is changed.
+        assert_eq!(
+            run(0x8914_1514).unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 0x24,
+                what: "a descriptor changed after loading"
+            }
+        );
+    }
+
+    /// A descriptor picked from the view heap by an index the code computes:
+    /// the address's high half is the carry of the addition alone.
+    #[test]
+    fn a_heap_address_carries_into_a_high_half_of_its_own() {
+        let words = |high: u32| -> Vec<u8> {
+            [
+                0x8F0C_8505, // s_lshl_b32 s12, s5, 5
+                0x8010_0C04, // s_add_u32 s16, s4, s12
+                high,
+                0xF408_0408,
+                0xFA00_0000, // s_load_dwordx4 s[16:19], s[16:17], null
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xE03C_1000,
+                0x8004_0202, // buffer_load_dwordx3 v[2:4], v2, s[16:19], 0 offen
+                S_ENDPGM,
+            ]
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect()
+        };
+        let run = |high| {
+            let p = crate::ir::build(&words(high), false, 256).unwrap();
+            track(&p, &[param(ResourceHeap, 4, 1)], HwStage::Cs, lanes(&p).as_ref())
+        };
+        // s_add_u32 s17, 0, src_scc
+        assert!(run(0x8011_FD80).is_ok());
+        // s_mov_b32 s17, 1
+        assert_eq!(
+            run(0xBE91_0381).unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 0xc,
+                what: "an address with an untracked high half"
+            }
+        );
     }
 
     /// The FidelityFX upscaler's byte accesses make a loaded buffer

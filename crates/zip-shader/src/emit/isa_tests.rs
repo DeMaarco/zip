@@ -2067,6 +2067,10 @@ fn cases() -> Vec<Case> {
         ("v_mad_i32_i24", |a, b, c| {
             (((a << 8) as i32 >> 8).wrapping_mul((b << 8) as i32 >> 8) as u32).wrapping_add(c)
         }),
+        ("v_mad_u32_u16", |a, b, c| (a & 0xFFFF).wrapping_mul(b & 0xFFFF).wrapping_add(c)),
+        ("v_mad_i32_i16", |a, b, c| {
+            ((i32::from(a as i16)).wrapping_mul(i32::from(b as i16)) as u32).wrapping_add(c)
+        }),
         ("v_bfe_u32", |a, b, c| {
             let (off, w) = (b & 31, c & 31);
             if w == 0 {
@@ -3155,6 +3159,9 @@ fn scalar_cases() -> Vec<Case> {
         ("s_bfm_b32", |a, b| {
             (((1u32 << (a & 31)).wrapping_sub(1)) << (b & 31), false)
         }),
+        ("s_pack_ll_b32_b16", |a, b| (a & 0xFFFF | b << 16, false)),
+        ("s_pack_lh_b32_b16", |a, b| (a & 0xFFFF | b & 0xFFFF_0000, false)),
+        ("s_pack_hh_b32_b16", |a, b| (a >> 16 | b & 0xFFFF_0000, false)),
         ("s_mul_i32", |a, b| (a.wrapping_mul(b), false)),
         ("s_mul_hi_u32", |a, b| {
             (((u64::from(a) * u64::from(b)) >> 32) as u32, false)

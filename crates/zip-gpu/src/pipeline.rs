@@ -64,9 +64,6 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
-    /// Its part in the stand-in for the indirect light.
-    #[cfg(windows)]
-    pub(crate) ambient: Option<crate::ambient::Role>,
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
@@ -121,8 +118,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 full_hash: *full.as_bytes(),
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -216,7 +211,6 @@ impl Shader {
             full_hash: source.full_hash,
             hash: source.hash.clone(),
             container: source.container.clone(),
-            ambient: source.ambient,
             probe: source.probe,
             translated: cell,
         })
@@ -891,6 +885,18 @@ pub(crate) extern "system" fn create_compute_x(
     out: *mut This,
 ) -> HRESULT {
     create_compute(this, desc, iid, out)
+}
+
+/// A compute pipeline of the program in `container`, for a device method
+/// that is handed the program some other way (`device::create_compute_parts`).
+pub(crate) fn create_compute_of(container: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
+    hand_out(
+        vec![shader("compute", container)],
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a

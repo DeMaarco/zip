@@ -346,17 +346,19 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written. `ZIP_DUMP_PSO=<dir>` saves each distinct
-/// description whole, parts and root signature too (`pso_dump`).
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// Device method 0x1c8, and 0x218 where [`create_compute_parts`] does not
+/// make the pipeline (`SLOT`). The title calls both (title+0x2477578 and
+/// title+0x24800d5) as `(this, description, interface id, out)`, asks for
+/// `ID3D12PipelineState`, and on success keeps the object `out` names and
+/// draws with it; on failure it goes without that pipeline, silently. The
+/// 0x1c8 description (graphics: registers, another part, then code and
+/// metadata of two stages) is not read yet: the call fails as it always
+/// did, with `out` null, and the first ones log the description's words
+/// and what its first word points at. `ZIP_DUMP_PSO=<dir>` saves each
+/// distinct description whole, parts and root signature too (`pso_dump`),
+/// and `zip pso` says what the saved ones are made of.
+/// shortcut: 0x1c8 is not implemented. Answering `S_OK` here without making
+/// the pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -400,6 +402,116 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+/// The most bytes of one part of a 0x218 description (the longest code seen
+/// is 240 KiB).
+const PART_LIMIT: u64 = 4 << 20;
+
+/// The container of the compute program a 0x218 description names, by
+/// `read` (address, size) of title memory: `None` if a part is not there,
+/// is not of a size a part has, or the whole does not read as a program.
+///
+/// The description is twelve words: the root signature, then (address,
+/// size) of the pipeline registers (0x1c bytes), the pipeline's metadata
+/// (0x14 bytes), the code and the program's metadata, then two addresses
+/// and a hash that are not read. The root signature's serialized form goes
+/// in too: it says where the program finds each parameter. The four parts
+/// are what the `FSPX` table
+/// of a container's `ACCC` part holds (`zip_shader::native::fspx_container`):
+/// the 3,329 distinct descriptions of a dumped run all read so, and 702 of
+/// them translate (`zip pso`; 1,370 of the others change a buffer's
+/// descriptor after loading it, which the translator does not follow yet).
+fn parts_container(
+    words: &[u64; 9],
+    root_signature: &[u8],
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let part = |i: usize, sizes: std::ops::RangeInclusive<u64>| {
+        let (at, size) = (words[1 + 2 * i], words[2 + 2 * i]);
+        (at != 0 && sizes.contains(&size)).then(|| read(at, size as usize)).flatten()
+    };
+    let packet = part(0, 0x1c..=0x1c)?;
+    let pipeline = part(1, 1..=0x100)?;
+    let code = part(2, 4..=PART_LIMIT)?;
+    let program = part(3, 0x18..=PART_LIMIT)?;
+    let container = zip_shader::native::fspx_container(&packet, &pipeline, &code, &program, root_signature);
+    let c = zip_shader::Container::parse(&container).ok()?;
+    zip_shader::native::fspx_program(c.part(zip_shader::FourCC::ACCC)?.data).ok()?;
+    Some(container)
+}
+
+/// Whether device method 0x218 makes its pipelines: only with
+/// `ZIP_COMPUTE_PARTS=1`.
+/// shortcut: off unless asked for. With them the title takes another way
+/// through its frame, one that leans on these programs, and four in five of
+/// them do not translate yet: the first run with the method on drew 2,732
+/// objects a frame for 3,770, dropped 2,306 dispatches a frame and showed a
+/// black picture. Without them the title goes without the pipelines, as it
+/// always did here, and draws what it can.
+fn compute_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIP_COMPUTE_PARTS").is_some_and(|v| v == "1"))
+}
+
+/// Device method 0x218: a compute pipeline whose program the title hands
+/// over as parts ([`parts_container`]), `(this, description, interface id,
+/// out)`. The pipeline is the one the plain method makes of the container
+/// those parts give, so its program is translated, cached and dropped when
+/// it does not translate as any other. A description that does not read
+/// fails as the method always did ([`unknown_pipeline`]), and so does every
+/// one unless the method is asked for ([`compute_parts`]).
+extern "system" fn create_compute_parts(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    /// Made, and not read.
+    static COUNTS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    #[cfg(windows)]
+    let container = compute_parts()
+        .then(|| {
+            let read = |at: u64, size: usize| {
+                let mut bytes = vec![0u8; size];
+                crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+            };
+            let head = read(desc as u64, 72)?;
+            let mut words = [0u64; 9];
+            for (w, c) in words.iter_mut().zip(head.as_chunks::<8>().0) {
+                *w = u64::from_le_bytes(*c);
+            }
+            // The root signature's serialized form, if the first word is one
+            // of ours (as `pso_dump` takes it).
+            let root: &[u8] = match read(words[0], 8) {
+                Some(first)
+                    if u64::from_le_bytes(first.as_slice().try_into().unwrap_or_default())
+                        == crate::root::functions() as u64 =>
+                {
+                    // SAFETY: one of our root signatures (its first word
+                    // says so), which the title holds for the call.
+                    unsafe { crate::root::blob(words[0] as usize as This) }
+                }
+                _ => &[],
+            };
+            parts_container(&words, root, read)
+        })
+        .flatten();
+    #[cfg(not(windows))]
+    let container = None::<Vec<u8>>;
+    let Some(container) = container else {
+        if compute_parts() {
+            COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        return unknown_pipeline::<0x218>(this, desc, iid, out);
+    };
+    #[cfg(windows)]
+    crate::pso_dump::description(0x218, desc);
+    let made = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if made == 1 || (made >= 1024 && made.is_power_of_two()) {
+        tracing::info!(
+            made,
+            not_read = COUNTS[1].load(Ordering::Relaxed),
+            "compute pipelines made of the parts of their programs (device method 0x218, ZIP_COMPUTE_PARTS=1)"
+        );
+    }
+    pipeline::create_compute_of(&container, iid, out)
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -455,7 +567,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = create_compute_parts as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -600,5 +712,46 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+    /// A 0x218 description over made-up memory: the parts of a program that
+    /// only ends.
+    #[test]
+    fn a_description_of_parts_gives_the_container_of_its_program() {
+        let mut packet = vec![0u8; 0x1c];
+        packet[0x0c..0x12].copy_from_slice(&[8, 0, 8, 0, 1, 0]);
+        let mut program = Vec::new();
+        program.extend(0x403u32.to_le_bytes());
+        program.extend((0x18u32 + 32 - 0x14).to_le_bytes());
+        program.extend(1u32.to_le_bytes());
+        program.extend([0; 12]);
+        program.extend([0x43]);
+        program.extend([0; 31]);
+        let memory = [
+            (0x1000u64, packet.clone()),
+            (0x2000, vec![7; 0x14]),
+            (0x3000, 0xBF81_0000u32.to_le_bytes().to_vec()),
+            (0x4000, program.clone()),
+        ];
+        let read = |at: u64, size: usize| {
+            memory.iter().find(|(start, bytes)| *start == at && bytes.len() >= size).map(|(_, b)| b[..size].to_vec())
+        };
+        let words = [0xdead, 0x1000, 0x1c, 0x2000, 0x14, 0x3000, 4, 0x4000, program.len() as u64];
+        let container = parts_container(&words, &[], read).unwrap();
+        assert_eq!(
+            container,
+            zip_shader::native::fspx_container(&packet, &[7; 0x14], &memory[2].1, &program, &[])
+        );
+        // Registers of another size, a part that is not there, and metadata
+        // that names another size of code.
+        let with = |i: usize, v: u64| {
+            let mut w = words;
+            w[i] = v;
+            w
+        };
+        assert!(parts_container(&with(2, 0x18), &[], read).is_none());
+        assert!(parts_container(&with(3, 0x9000), &[], read).is_none());
+        assert!(parts_container(&with(5, 0), &[], read).is_none());
+        let longer = |at: u64, size: usize| if at == 0x3000 { Some(vec![0; size]) } else { read(at, size) };
+        assert!(parts_container(&with(6, 8), &[], longer).is_none());
     }
 }

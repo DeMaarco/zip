@@ -329,6 +329,10 @@ struct Lower<'a> {
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
+    /// Scalars parked in a VGPR lane (`v_writelane_b32`) that have no value as a number
+    /// (a descriptor's dword, a lane mask): the lane got 0, and a read of that lane as a
+    /// number is refused ([`Self::parked_valueless`]).
+    parked_dead: HashSet<Value>,
     /// See [`ordered_section`] (pixel programs).
     ordered: HashSet<Site>,
     /// Raw UAV buffers (see [`Lower::entry`]) the program loads from past its
@@ -488,6 +492,8 @@ enum MaskData {
     None,
 }
 
+/// What a descriptor's dword without a host value stops with where it is read as a number.
+pub(super) const STALE_DWORD: Why = "a descriptor's address or format read as data";
 /// What a value holding a lane mask read as a number stops with.
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
@@ -2253,6 +2259,7 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
+            parked_dead: HashSet::new(),
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
@@ -4859,6 +4866,22 @@ impl<'a> Lower<'a> {
             // lanes it adds only feed derivatives, and exports keep their own
             // masks. Wrong if such a section had a side effect.
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
+            // A descriptor's dword without a host value where a lane mask is
+            // read (the register holds the descriptor on one path into a
+            // join and a mask on the other): the register is dead on that
+            // path, as where such a dword meets numbers ([`Self::dead`]), so
+            // no lane is in it. The compiler's own code agrees where it was
+            // seen: the join is entered that way with no lane running
+            // (`s_cbranch_execz`) and the mask is cut by EXEC first thing.
+            // shortcut: taken for every use of such a register as a mask.
+            Atom::Opaque(v) if self.stale_join(v, &mut Vec::new()) => Ok(self.s.m.bool(false)),
+            // What the code computed from such a dword likewise (the words of a buffer's
+            // descriptor it made raw, `Resources::made_raw`, left in their registers).
+            Atom::Opaque(v)
+                if matches!(self.vals.get(&v), Some(Val::Missing(w)) if *w == STALE_DWORD) =>
+            {
+                Ok(self.s.m.bool(false))
+            }
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
             Atom::Opaque(v) if self.console_lanes => {
@@ -6374,6 +6397,11 @@ impl<'a> Lower<'a> {
         if self.stale.contains(&v) {
             return true;
         }
+        // A copy of one (a scalar move: the compiler's own, or what a scalar parked in a
+        // VGPR lane and taken back becomes, `ir::unspill`).
+        if let Some(from) = self.moved_from(v) {
+            return self.dead(from, seen);
+        }
         let st = self.x.st;
         if self.mask_data != MaskData::Console
             && (st.masks.contains_key(&v) || st.highs.contains_key(&v))
@@ -6391,6 +6419,92 @@ impl<'a> Lower<'a> {
             .args
             .iter()
             .all(|&a| self.dead(a, seen))
+    }
+
+    /// The scalar value `v` is a plain copy of (`s_mov_b32`, or a dword of `s_mov_b64`,
+    /// from a register).
+    fn moved_from(&self, v: Value) -> Option<Value> {
+        let b = *self.def_block.get(&v)?;
+        let inst = self.x.p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v))?;
+        if !matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
+            return None;
+        }
+        let dword = inst.writes.iter().position(|w| w.1 == v)?;
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        match *src.first()? {
+            Operand::Scalar { code, .. } if code != NULL => inst.read(Reg::S(code + dword as u8)),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is a descriptor dword without a host value ([`Self::stale`]) or a join
+    /// of nothing but such dwords.
+    fn stale_join(&self, v: Value, seen: &mut Vec<Value>) -> bool {
+        if self.stale.contains(&v) {
+            return true;
+        }
+        if let Some(from) = self.moved_from(v) {
+            return self.stale_join(from, seen);
+        }
+        let Some(&(b, i)) = self.phi_at.get(&v) else {
+            return false;
+        };
+        if seen.contains(&v) {
+            return true;
+        }
+        seen.push(v);
+        self.x.p.blocks[b].phis[i].args.iter().all(|&a| self.stale_join(a, seen))
+    }
+
+    /// Whether lane `lane` (any lane for `None`) of the VGPR value `v` holds a scalar
+    /// parked there that has no value as a number ([`Self::parked_dead`]): by the lane
+    /// writes that made `v`, through the joins on the way.
+    fn parked_valueless(&self, v: Value, lane: Option<u32>, seen: &mut Vec<Value>) -> bool {
+        if seen.contains(&v) {
+            return false;
+        }
+        seen.push(v);
+        if let Some(&(b, i)) = self.phi_at.get(&v) {
+            let args = self.x.p.blocks[b].phis[i].args.clone();
+            return args.into_iter().any(|a| self.parked_valueless(a, lane, seen));
+        }
+        let Some(&b) = self.def_block.get(&v) else {
+            return false;
+        };
+        let Some(inst) = self.x.p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else {
+            return false;
+        };
+        let Fields::Valu(f) = &inst.fields else {
+            return false;
+        };
+        if inst.name() != "v_writelane_b32" {
+            return false;
+        }
+        let (Some(Operand::Vector { reg, .. }), [value, at]) = (f.dst, &f.src[..]) else {
+            return false;
+        };
+        let written = match *at {
+            Operand::Const(k) => crate::resource::inline(k),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        };
+        let here = match (lane, written) {
+            (Some(l), Some(w)) => l == w,
+            // A lane the code computes may be any.
+            _ => true,
+        };
+        let dead = matches!(*value, Operand::Scalar { code, .. }
+            if code != NULL && inst.read(Reg::S(code)).is_some_and(|x| self.parked_dead.contains(&x)));
+        if here && dead {
+            return true;
+        }
+        // A write to this very lane replaces what was there.
+        if here && lane.is_some() && written.is_some() {
+            return false;
+        }
+        inst.read(Reg::V(reg)).is_some_and(|old| self.parked_valueless(old, lane, seen))
     }
 
     /// `s_bcnt1_i32_b*` of the lanes that differ from the first lane's value:
@@ -6716,6 +6830,28 @@ impl<'a> Lower<'a> {
                     self.set(scc, Val::Bit(s));
                     Ok(())
                 }
+                "s_bfm_b64" => {
+                    // A mask of S0[5:0] bits from bit S1[5:0]; SCC is left.
+                    let (w, at) = (src32(self, 0)?, src32(self, 1)?);
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    let k63 = self.s.m.i32(63);
+                    let w = self.s.m.bin(c, Bin::And, w, k63);
+                    let at = self.s.m.bin(c, Bin::And, at, k63);
+                    let w = self.s.m.cast(c, Cast::ZExt, w, i64t);
+                    let at = self.s.m.cast(c, Cast::ZExt, at, i64t);
+                    let one = self.s.m.int_const(i64t, 1);
+                    let m = self.s.m.bin(c, Bin::Shl, one, w);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let r = self.s.m.bin(c, Bin::Shl, m, at);
+                    let k32 = self.s.m.int_const(i64t, 32);
+                    let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
+                    let rh = self.s.m.bin(c, Bin::LShr, r, k32);
+                    let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                    self.set(lo, Val::I32(rl));
+                    self.set(hi, Val::I32(rh));
+                    Ok(())
+                }
                 "s_mov_b64" => {
                     // Each half by itself: two numbers that travel as a pair (two scalars
                     // parked in neighbouring VGPR lanes, say) need not both have a value.
@@ -6910,6 +7046,25 @@ impl<'a> Lower<'a> {
                     let nb = self.s.m.bin(c, Bin::Xor, bit, ones);
                     (self.s.m.bin(c, Bin::And, old, nb), None)
                 }
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // Two 16-bit halves in one dword: the low half from S0's low
+                // (`l`) or high (`h`) half, the high half from S1's. SCC is
+                // left.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                let a = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    let high = self.s.m.i32(0xFFFF_0000);
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
             }
             "s_bfm_b32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -7307,13 +7462,14 @@ impl<'a> Lower<'a> {
     /// rebuilt from the host view's dimensions in the GFX10 layout (image
     /// dword 1 bits 30-31 and dword 2 bits 0-13 width - 1, dword 2 bits
     /// 14-29 height - 1, dword 3 identity swizzle, last level at 16, type at
-    /// 28, dword 4 depth or layers - 1; buffer dword 2 the record count).
+    /// 28, dword 4 depth or layers - 1, dword 5 the last level at 4; buffer
+    /// dword 2 the record count, dword 1 the element size at 16).
     // shortcut: the base level reads 0 (the host view starts at its own
     // level 0, so sizes the code shifts by it come out right) and the other
     // dwords (addresses, formats, tiling) have no host value: reading them
     // stops the program.
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        const OTHER: Why = "a descriptor's address or format read as data";
+        const OTHER: Why = STALE_DWORD;
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -7356,13 +7512,52 @@ impl<'a> Lower<'a> {
         // this one's kind. The handle is still made from this load's own operands, which
         // hold here.
         let address = self.scalar.get(&site).copied();
+        // In a loop over the distinct values of an index held per lane (the console's
+        // waterfall) the address is computed anew: the same descriptor is picked where the
+        // index is the first lane's of the same VGPR value, shifted alike. And the first
+        // four dwords of an image's descriptor, loaded for its width alone, are those of a
+        // load of all eight from that address.
+        let def_block = &self.def_block;
+        let writer = |v: Value| {
+            let b = *def_block.get(&v)?;
+            x.p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        let picked_by = |dynamic: Option<Value>| -> Option<(Value, u32)> {
+            let shift = writer(dynamic?)?;
+            let Fields::Sop { src, .. } = &shift.fields else {
+                return None;
+            };
+            let (&Operand::Scalar { code, .. }, &Operand::Const(k)) = (src.first()?, src.get(1)?) else {
+                return None;
+            };
+            let first = writer(shift.read(Reg::S(code))?)?;
+            let Fields::Valu(f) = &first.fields else {
+                return None;
+            };
+            let &Operand::Vector { reg, .. } = f.src.first()? else {
+                return None;
+            };
+            (shift.name() == "s_lshl_b32" && first.name() == "v_readfirstlane_b32")
+                .then(|| Some((first.read(Reg::V(reg))?, crate::resource::inline(k)?)))
+                .flatten()
+        };
         let twin = || {
             let a = address?;
-            let same = |s: Site| x.p.blocks[s.0].insts[s.1].name() == inst.name();
+            let same = |s: Site| {
+                let other = x.p.blocks[s.0].insts[s.1].name();
+                other == inst.name() || (inst.name() == "s_load_dwordx4" && other == "s_load_dwordx8")
+            };
+            let there = |b: &Address| {
+                *b == a
+                    || (b.param == a.param
+                        && b.offset == a.offset
+                        && picked_by(a.dynamic).is_some()
+                        && picked_by(a.dynamic) == picked_by(b.dynamic))
+            };
             x.res
                 .scalar
                 .iter()
-                .filter(|(s, b)| *s != site && *b == a && same(*s))
+                .filter(|(s, b)| *s != site && there(b) && same(*s))
                 .find_map(|(s, _)| use_of(*s))
         };
         let use_at = use_of(site).or_else(twin);
@@ -7485,9 +7680,11 @@ impl<'a> Lower<'a> {
                     0 => 1,
                     1 => 2,
                     2 => 4,
+                    // A cube map (sampled; its size or its levels read here).
+                    3 => 5,
                     4 => 6,
                     5 => 7,
-                    _ => return Err("an image dimension (cube or MSAA)"),
+                    _ => return Err("an image dimension (MSAA)"),
                 };
                 ((kind | u, 0x409), Some(kind))
             }
@@ -7554,6 +7751,8 @@ impl<'a> Lower<'a> {
                 let (height, depth) = match kind {
                     1 => (one, one),
                     2 => (field(self, 1), one),
+                    // A cube map's six faces are its slices.
+                    5 => (field(self, 1), self.s.m.i32(6)),
                     6 => (one, field(self, 1)),
                     _ => (field(self, 1), field(self, 2)),
                 };
@@ -7578,11 +7777,19 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::And, hi, mask);
                 let ht = self.s.m.bin(c, Bin::Shl, height, k14);
                 let d2 = self.s.m.bin(c, Bin::Or, hi, ht);
-                let ty = [0, 8, 9, 0, 10, 0, 12, 13][kind as usize];
+                let ty = [0, 8, 9, 0, 10, 11, 12, 13][kind as usize];
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
-                vec![(1, d1), (2, d2), (3, d3), (4, depth)]
+                // Dword 5: the last level of the whole texture at bit 4. Its
+                // low four bits (set when a 3D texture is viewed as slices,
+                // whose count is then dword 4's last slice less its first)
+                // read 0: the code takes the depth of the level instead, as
+                // for any 3D view.
+                // shortcut: the view's levels are taken for the texture's.
+                let k4 = k(self, 4);
+                let d5 = self.s.m.bin(c, Bin::Shl, levels, k4);
+                vec![(1, d1), (2, d2), (3, d3), (4, depth), (5, d5)]
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
@@ -7619,6 +7826,25 @@ impl<'a> Lower<'a> {
                     && let Some((lo, hi)) = self.view_address(site)
                 {
                     words.extend([(0, lo), (1, hi)]);
+                }
+                // Its element size (dword 1 bits 16-29) where the code reads
+                // it: the compiler takes it from there to turn an element's
+                // number into a byte when it makes the descriptor raw
+                // (`Resources::made_raw`). From the used-resource entry, or
+                // for a buffer picked from the heap the host's table.
+                let sized = inst
+                    .write(Reg::S(code + first + 1))
+                    .is_some_and(|v| self.read_as_number(v));
+                if sized && !words.iter().any(|w| w.0 == 1) {
+                    let size = if stride >= 4 && stride.is_multiple_of(4) {
+                        Some(self.s.m.i32(stride))
+                    } else {
+                        self.slot_stride(&src)?
+                    };
+                    if let Some(size) = size {
+                        let k16 = self.s.m.i32(16);
+                        words.push((1, self.s.m.bin(c, Bin::Shl, size, k16)));
+                    }
                 }
                 words
             }
@@ -9805,6 +10031,19 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readlane_b32" => {
+                // A lane that holds what has no value as a number.
+                if let Some(&Operand::Vector { reg, .. }) = v.src.first()
+                    && let Some(vector) = inst.read(Reg::V(reg))
+                {
+                    let lane = match v.src.get(1) {
+                        Some(&Operand::Const(k)) => crate::resource::inline(k),
+                        Some(&Operand::Literal(x)) => Some(x),
+                        _ => None,
+                    };
+                    if self.parked_valueless(vector, lane, &mut Vec::new()) {
+                        return Err("a descriptor's dword or a lane mask parked in a lane, read as a number");
+                    }
+                }
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
@@ -9863,7 +10102,33 @@ impl<'a> Lower<'a> {
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                // A descriptor's dword without a host value parked there (the
+                // compiler parks whole descriptors beside the numbers it has
+                // no register for) leaves 0: no program reads it back as a
+                // number, the descriptor it is part of is followed by itself
+                // (`Resources`), and the numbers in the other lanes stay.
+                let parked = match v.src.first() {
+                    Some(&Operand::Scalar { code, .. }) if code != NULL => inst.read(Reg::S(code)),
+                    _ => None,
+                };
+                // A lane mask parked there likewise, where the mask is no
+                // number here: the pass that follows masks takes it back out
+                // of the lane by itself (`structure`).
+                // A read of such a lane as a number is refused
+                // ([`Self::parked_valueless`]).
+                let a = match (parked, s(self, 0)) {
+                    (_, Ok(a)) => a,
+                    (Some(x), Err(_))
+                        if self.stale_join(x, &mut Vec::new())
+                            || self.x.st.masks.contains_key(&x)
+                            || self.x.st.highs.contains_key(&x) =>
+                    {
+                        self.parked_dead.insert(x);
+                        self.s.m.i32(0)
+                    }
+                    (_, Err(why)) => return Err(why),
+                };
+                let lane = s(self, 1)?;
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };
@@ -10997,11 +11262,12 @@ impl<'a> Lower<'a> {
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
                 self.s.m.bin(c, Bin::Add, n, b)
             }
-            "v_mad_u32_u24" | "v_mad_i32_i24" => {
+            // The product of the operands' low 24 (16) bits, plus the third.
+            "v_mad_u32_u24" | "v_mad_i32_i24" | "v_mad_u32_u16" | "v_mad_i32_i16" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mad_i32_i24" {
+                    k(self, if name.ends_with("16") { 16 } else { 8 }),
+                    if name.starts_with("v_mad_i32") {
                         Bin::AShr
                     } else {
                         Bin::LShr
@@ -12047,11 +12313,17 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
+            // shortcut: stores are taken to write a float format (the
+            // console converts by the view's format).
             // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
+            let counted = self.is_counter(src);
+            let counter = *dmask == 1 && counted;
+            if *dmask & 0xF == 0 {
+                return Err("an image store of no channel");
+            }
+            // Some channels into a view of integers (the program counts in
+            // it): the float store below would not write its numbers.
+            if *dmask != 0xF && counted && !counter {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -12090,8 +12362,22 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            // The channels of `dmask` come one after another in the data
+            // (a store of red and green alone has two values); the others
+            // get 0. The host's store takes all four either way, and a view
+            // of fewer channels keeps the ones it has.
+            // shortcut: on the console a channel left out of the mask keeps
+            // nothing either (the texel is written whole), but what it gets
+            // there is not known; 0 is taken.
             let mut vals = Vec::new();
-            for k in 0..4u8 {
+            let mut given = 0u8;
+            for channel in 0..4u8 {
+                if *dmask >> channel & 1 == 0 {
+                    vals.push(self.s.m.f32(0));
+                    continue;
+                }
+                let k = given;
+                given += 1;
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
@@ -13054,15 +13340,22 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
+                // shortcut: typed stores are taken to write a float format.
+                if *offen || *offset != 0 {
+                    return Err("a typed buffer store at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+                // The channels the instruction has (`_x` one, `_xy` two, ...),
+                // then 0 for the rest: the host's store takes four, and a
+                // view of fewer channels keeps the ones it has, as with an
+                // image store of some channels.
+                let given = vals.len();
                 for x in vals {
                     args.push(self.as_float(x));
+                }
+                for _ in given..4 {
+                    args.push(self.s.m.f32(0));
                 }
                 (69, "bufferStore.f32")
             } else {

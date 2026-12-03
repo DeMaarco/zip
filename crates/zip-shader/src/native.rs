@@ -153,6 +153,17 @@ const PACKET_RSRC1: usize = 0x14;
 const PACKET_RSRC2: usize = 0x18;
 const FSPX_RECORDS: usize = 0x18;
 const FSPX_RECORD: usize = 32;
+/// The user SGPRs of root constants while an `FSPX` table is read: its
+/// records do not say how many.
+const CONSTANTS_UNSIZED: u32 = u32::MAX;
+/// An entry of ours in an `FSPX` table, no kind of the console's: the
+/// layout the root signature gives the user SGPRs ([`root_layout`]).
+const FSPX_LAYOUT: u32 = 0x5a49_5000;
+const LAYOUT_RECORD: usize = 8;
+/// Root signature flags: the code indexes the view heap, and the sampler
+/// heap, itself.
+const VIEW_HEAP_INDEXED: u32 = 0x400;
+const SAMPLER_HEAP_INDEXED: u32 = 0x800;
 /// Unpacked blobs are a few KiB; refuse to allocate for absurd sizes.
 const MAX_UNPACKED: u64 = 16 << 20;
 
@@ -777,6 +788,93 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     Ok(out)
 }
 
+/// Where a root signature puts its parameters in a compute program's user
+/// SGPRs, as [`FSPX_LAYOUT`] holds it: per parameter and heap 8 bytes, u8
+/// root type (as the `FSPX` records number them; 5 and 6 the view and
+/// sampler heaps), u8 first user-data dword, u8 root slot, u8 0, u32 user
+/// SGPRs. `None` if `root_signature` is not a serialized one.
+///
+/// The parameters follow each other from `first` in the root signature's
+/// order: a table takes one dword, root constants one each, a root view two.
+/// After them come the address of the view heap, then that of the sampler
+/// heap, each if the root signature's flags have the code index it. So it is
+/// in every one of the 3,329 compute programs of a dumped run: each of
+/// 130,000 resource records sits where this puts its parameter, and the
+/// registers name as many user SGPRs past the parameters as there are heaps.
+/// shortcut: with both heaps, that the view heap's comes first is taken, not
+/// seen (the other order translates the same programs of that run).
+fn root_layout(root_signature: &[u8], first: u8) -> Option<Vec<u8>> {
+    let c = crate::Container::parse(root_signature).ok()?;
+    let r = c.part(crate::FourCC::RTS0)?.data;
+    let word = |at: usize| u32_at(r, at).ok();
+    let (count, params, flags) = (word(4)? as usize, word(8)? as usize, word(20)?);
+    let mut out = Vec::new();
+    let mut next = u32::from(first);
+    let mut push = |root: u8, slot: u8, sgprs: u32| -> Option<()> {
+        out.push(root);
+        out.push(u8::try_from(next).ok()?);
+        out.push(slot);
+        out.push(0);
+        out.extend(sgprs.to_le_bytes());
+        next += sgprs;
+        Some(())
+    };
+    for i in 0..count.min(64) {
+        let at = params + 12 * i;
+        let (root, sgprs) = match word(at)? {
+            0 => (3, 1),
+            1 => (0, word(word(at + 8)? as usize + 8)?.min(64)),
+            2..=4 => (1, 2),
+            _ => return None,
+        };
+        push(root, i as u8, sgprs)?;
+    }
+    if flags & VIEW_HEAP_INDEXED != 0 {
+        push(5, u8::MAX, 1)?;
+    }
+    if flags & SAMPLER_HEAP_INDEXED != 0 {
+        push(6, u8::MAX, 1)?;
+    }
+    Some(out)
+}
+
+/// The container of a compute program a title hands over as its parts
+/// (console device method 0x218 takes them one by one, with the pipeline's
+/// root signature): an `ACCC` part with the `FSPX` table [`fspx_program`]
+/// reads, its kinds 0, 1, 6 and 7 being `packet` (the pipeline registers,
+/// 0x1c bytes), `pipeline` (the pipeline's metadata), `code` and `program`
+/// (the program's metadata), and an entry of ours with the layout
+/// `root_signature` (its serialized form) gives the user SGPRs
+/// ([`root_layout`]; left out if it is not one). The same parts give the
+/// same bytes, so the container names the program as any other's does.
+pub fn fspx_container(packet: &[u8], pipeline: &[u8], code: &[u8], program: &[u8], root_signature: &[u8]) -> Vec<u8> {
+    // The metadata's first user-data dword; its bit 7 is something else.
+    let first = program.get(0x15).copied().unwrap_or(0) & 0x7f;
+    let layout = root_layout(root_signature, first);
+    let mut parts = vec![(FSPX_PACKET, packet), (1, pipeline), (FSPX_CODE, code), (FSPX_METADATA, program)];
+    if let Some(layout) = &layout {
+        parts.push((FSPX_LAYOUT, layout));
+    }
+    let mut at = FSPX_HEADER + 16 * parts.len();
+    let total = at + parts.iter().map(|(_, b)| b.len()).sum::<usize>();
+    let mut table = Vec::with_capacity(total);
+    table.extend(b"FSPX");
+    table.extend(FSPX_VERSION.to_le_bytes());
+    table.extend((parts.len() as u32).to_le_bytes());
+    table.extend((total as u32).to_le_bytes());
+    for (kind, bytes) in &parts {
+        table.extend(kind.to_le_bytes());
+        table.extend((at as u32).to_le_bytes());
+        table.extend((bytes.len() as u32).to_le_bytes());
+        table.extend(0u32.to_le_bytes());
+        at += bytes.len();
+    }
+    for (_, bytes) in &parts {
+        table.extend(*bytes);
+    }
+    crate::dxbc::build(&[(crate::FourCC::ACCC, &table)])
+}
+
 /// The compute program of an `ACCC` part, which a container carries in place
 /// of `DXIL` when another compiler made the native code (the AMD
 /// FidelityFX upscaler's shaders). Layout as observed (offsets from "FSPX"):
@@ -792,8 +890,11 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
 ///         u64 0, u8 0x40, u8 first user-data dword, u8 count of 0x41
 ///         records, u8 0; then 32-byte records from +0x18, each a u32 tag:
 ///   0x41  a resource the code reads: u8 resource type (as FSSM's used
-///         entries), u8 root type, u16 0, u32 table offset (dwords), u32
-///         register, u32 view dimension (1 buffer, 4 2D, 0 root view),
+///         entries), u8 root type (0 root constants, as many as reach
+///         the next parameter read; 1 descriptor; 3 table; 4 a sampler the
+///         code holds), u16 0, u32 table offset (dwords), u32 register,
+///         u32 a buffer's element size in bytes (0 for what is not in a
+///         table; 4 for images),
 ///         u8 descriptor dwords, u8 user-data dword, u8 root slot, u8 0,
 ///         u32 -1, u32 0
 ///   0x42  a view declaration: u32 0, u8 1, u8 class (0 SRV, 1 UAV),
@@ -818,6 +919,14 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             }
         }
         Err(Malformed("FSPX entry missing"))
+    };
+    let optional = |kind: u32| -> Result<Option<&[u8]>, ShaderError> {
+        for i in 0..count {
+            if u32_at(part, FSPX_HEADER + 16 * i)? == kind {
+                return entry(kind).map(Some);
+            }
+        }
+        Ok(None)
     };
     let packet = entry(FSPX_PACKET)?;
     let code = entry(FSPX_CODE)?;
@@ -856,7 +965,13 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             root,
             table_offset_dwords: le32(e, 8),
             lower_bound: le32(e, 12),
-            stride: 0,
+            // A buffer's element size, where it is one of whole dwords
+            // (the word is something else for an image, and 1 for the
+            // upscaler's buffers, read as before).
+            stride: match le32(e, 16) {
+                n if e[20] == 4 && n >= 4 && n.is_multiple_of(4) => n,
+                _ => 0,
+            },
             dwords: e[20],
             user_data: e[21],
             slot: e[22],
@@ -866,6 +981,8 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             RootType::Descriptor => 2,
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
+            // The record does not say how many: set below.
+            RootType::Constants => CONSTANTS_UNSIZED,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
         };
         if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
@@ -880,16 +997,56 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
+    let io = ComputeIo {
+        rsrc2: u32_at(packet, PACKET_RSRC2)?,
+        threads: [threads(0)?, threads(1)?, threads(2)?],
+    };
+    // The root signature's layout, where the table has it
+    // ([`fspx_container`]): how many root constants a parameter is, and the
+    // parameters the records do not name (they name what the code reads at a
+    // place known beforehand: a table read at an index the code computes, or
+    // a heap, has no record).
+    if let Some(table) = optional(FSPX_LAYOUT)? {
+        for e in table.as_chunks::<LAYOUT_RECORD>().0 {
+            let (root, user_data, slot) = (RootType::from_raw(e[0].into()), e[1], e[2]);
+            let sgprs = le32(e, 4);
+            let heap = matches!(root, RootType::ResourceHeap | RootType::SamplerHeap);
+            match layout.iter_mut().find(|p| p.slot == slot && !heap) {
+                Some(p) if p.root == RootType::Constants => p.sgprs = sgprs,
+                Some(_) => {}
+                None => layout.push(RootParam {
+                    root,
+                    table_offset_dwords: 0,
+                    sgprs,
+                    base_register: 0,
+                    user_data,
+                    slot,
+                }),
+            }
+        }
+    }
+    // Root constants without it: the record names their first user-data
+    // dword, not how many they are (its count of dwords is 4 whatever the
+    // root signature gives). They are taken to reach the next parameter the
+    // code reads, or the last user SGPR.
+    let starts: Vec<u32> = layout.iter().map(|p| u32::from(p.user_data)).collect();
+    for p in layout.iter_mut().filter(|p| p.sgprs == CONSTANTS_UNSIZED) {
+        let first = u32::from(p.user_data);
+        let end = starts
+            .iter()
+            .copied()
+            .filter(|&s| s > first)
+            .min()
+            .unwrap_or_else(|| u32::from(io.user_sgprs()).max(first + 1));
+        p.sgprs = end - first;
+    }
     Ok(NativeProgram {
         stage: HwStage::Cs,
         wave64,
         vgprs,
         layout,
         used,
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
-        }),
+        io: StageIo::Cs(io),
         code: code.to_vec(),
     })
 }
@@ -1756,5 +1913,130 @@ mod tests {
             ..native
         };
         assert_eq!(vs.patched_code(), code);
+    }
+
+    /// The parts of a compute program as a title hands them to device
+    /// method 0x218: registers saying `user_sgprs` user SGPRs, a hash, code
+    /// that only ends, and metadata of the `resources` (root type, user-data
+    /// dword, root slot) then the hash record.
+    fn fspx_parts(user_sgprs: u32, resources: &[(u8, u8, u8)]) -> [Vec<u8>; 4] {
+        let mut packet = vec![0u8; 0x1c];
+        packet[PACKET_THREADS..PACKET_THREADS + 6].copy_from_slice(&[8, 0, 8, 0, 1, 0]);
+        packet[PACKET_RSRC2..].copy_from_slice(&(user_sgprs << 1).to_le_bytes());
+        let code = 0xBF81_0000u32.to_le_bytes().to_vec();
+        let mut program = Vec::new();
+        program.extend(0x403u32.to_le_bytes());
+        program.extend(((FSPX_RECORDS + FSPX_RECORD * (resources.len() + 1) - 0x14) as u32).to_le_bytes());
+        program.extend(1u32.to_le_bytes());
+        program.extend([0; 12]);
+        for &(root, user_data, slot) in resources {
+            let mut e = [0u8; FSPX_RECORD];
+            e[0] = 0x41;
+            (e[4], e[5], e[20], e[21], e[22]) = (2, root, 4, user_data, slot);
+            program.extend(e);
+        }
+        let mut hash = [0u8; FSPX_RECORD];
+        hash[0] = 0x43;
+        program.extend(hash);
+        [packet, vec![0; 0x14], code, program]
+    }
+
+    fn fspx_of(parts: &[Vec<u8>; 4]) -> NativeProgram {
+        let container = fspx_container(&parts[0], &parts[1], &parts[2], &parts[3], &[]);
+        let c = crate::Container::parse(&container).unwrap();
+        let programs = native_programs(c.part(crate::FourCC::ACCC).unwrap().data).unwrap();
+        assert_eq!(programs.len(), 1);
+        programs.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn a_program_handed_over_as_parts_reads_as_a_container() {
+        let parts = fspx_parts(4, &[(3, 0, 0)]);
+        let p = fspx_of(&parts);
+        assert_eq!(p.stage, HwStage::Cs);
+        assert!(p.wave64);
+        assert_eq!(p.code, parts[2]);
+        assert!(matches!(&p.io, StageIo::Cs(cs) if cs.threads == [8, 8, 1] && cs.user_sgprs() == 4));
+        assert_eq!((p.layout[0].root, p.layout[0].sgprs), (RootType::Table, 1));
+        // The same parts, the same container.
+        assert_eq!(
+            fspx_container(&parts[0], &parts[1], &parts[2], &parts[3], &[]),
+            fspx_container(&parts[0], &parts[1], &parts[2], &parts[3], &[])
+        );
+    }
+
+    /// Root constants reach the next parameter the code reads, or the last
+    /// user SGPR.
+    #[test]
+    fn fspx_root_constants_are_sized_by_what_follows_them() {
+        let sgprs = |p: &NativeProgram| -> Vec<(RootType, u8, u32)> {
+            p.layout.iter().map(|l| (l.root, l.user_data, l.sgprs)).collect()
+        };
+        let between = fspx_of(&fspx_parts(10, &[(3, 0, 0), (0, 2, 1), (3, 6, 2)]));
+        assert_eq!(
+            sgprs(&between),
+            [(RootType::Table, 0, 1), (RootType::Constants, 2, 4), (RootType::Table, 6, 1)]
+        );
+        let last = fspx_of(&fspx_parts(10, &[(3, 0, 0), (0, 6, 2)]));
+        assert_eq!(sgprs(&last)[1], (RootType::Constants, 6, 4));
+        // Registers that name fewer user SGPRs than the constants' first.
+        let short = fspx_of(&fspx_parts(2, &[(0, 6, 2)]));
+        assert_eq!(sgprs(&short), [(RootType::Constants, 6, 1)]);
+    }
+    /// A serialized root signature (version 1.0): `params` are a table (0),
+    /// so many root constants (1, n) or a root view (2).
+    fn root_signature(params: &[(u32, u32)], flags: u32) -> Vec<u8> {
+        let mut r = Vec::new();
+        let table = 24;
+        let mut payload = table + 12 * params.len() as u32;
+        for w in [1, params.len() as u32, table, 0, 0, flags] {
+            r.extend(w.to_le_bytes());
+        }
+        for &(kind, _) in params {
+            for w in [kind, 0, payload] {
+                r.extend(w.to_le_bytes());
+            }
+            payload += 12;
+        }
+        for &(kind, n) in params {
+            // Constants: register, space, how many. (The others' payloads
+            // are not read.)
+            let words = if kind == 1 { [500, 0, n] } else { [0, 0, 0] };
+            for w in words {
+                r.extend(w.to_le_bytes());
+            }
+        }
+        crate::dxbc::build(&[(crate::FourCC::RTS0, &r)])
+    }
+
+    /// The root signature says how many root constants there are, and adds
+    /// the parameters and heaps the records do not name.
+    #[test]
+    fn fspx_parameters_follow_the_root_signature() {
+        let mut parts = fspx_parts(10, &[(3, 4, 0), (0, 5, 1)]);
+        // The metadata's first user-data dword, with the bit that is not
+        // part of it.
+        parts[3][0x15] = 4 | 0x80;
+        let root = root_signature(&[(0, 0), (1, 2), (2, 0), (0, 0)], 0xc00);
+        let container = fspx_container(&parts[0], &parts[1], &parts[2], &parts[3], &root);
+        let c = crate::Container::parse(&container).unwrap();
+        let p = fspx_program(c.part(crate::FourCC::ACCC).unwrap().data).unwrap();
+        let layout: Vec<(RootType, u8, u32, u8)> =
+            p.layout.iter().map(|l| (l.root, l.user_data, l.sgprs, l.slot)).collect();
+        assert_eq!(
+            layout,
+            [
+                (RootType::Table, 4, 1, 0),
+                (RootType::Constants, 5, 2, 1),
+                (RootType::Descriptor, 7, 2, 2),
+                (RootType::Table, 9, 1, 3),
+                (RootType::ResourceHeap, 10, 1, u8::MAX),
+                (RootType::SamplerHeap, 11, 1, u8::MAX),
+            ]
+        );
+        // Another root signature, another container; none, the records alone.
+        let other = root_signature(&[(0, 0), (1, 4)], 0);
+        assert_ne!(container, fspx_container(&parts[0], &parts[1], &parts[2], &parts[3], &other));
+        assert_eq!(fspx_of(&parts).layout.len(), 2);
     }
 }

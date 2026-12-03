@@ -201,6 +201,14 @@ enum Command {
         /// The folder of the dump. Default: `pso-dump` in the cache, where
         /// the launcher has it written.
         dir: Option<PathBuf>,
+        /// List instead the shortest 0x218 program whose outcome has this
+        /// text in it (the code of the game: not to be passed on).
+        #[arg(long)]
+        show: Option<String>,
+        /// Report only the 0x218 programs whose outcome in the last report
+        /// had this text in it (the outcomes are kept beside the dump).
+        #[arg(long)]
+        only: Option<String>,
     },
 }
 
@@ -299,7 +307,7 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         Command::CacheCheck { game, repair, all } => cache_check::run(game, repair, all),
-        Command::Pso { dir } => pso::run(dir),
+        Command::Pso { dir, show, only } => pso::run(dir, show, only),
     }
 }
 

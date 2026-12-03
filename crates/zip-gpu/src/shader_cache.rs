@@ -231,6 +231,27 @@ pub fn entry(bytes: &[u8]) -> Entry {
     }
 }
 
+/// The translator's answer for `container`. A panic of the translator is a
+/// reason like another: the shader does not translate and its draws are
+/// dropped, where the panic would take the thread that asked (a worker that
+/// makes pipelines, or the title's own) with it. Three of the compute
+/// programs a title hands over as parts (device method 0x218) make it panic
+/// ("forward reference outside a phi": a value used where its definition
+/// does not reach).
+fn translate_guarded(container: &[u8]) -> Result<HostShader, String> {
+    match std::panic::catch_unwind(|| zip_shader::emit::translate(container)) {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(panic) => {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|m| (*m).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            Err(format!("the translator panicked: {what}"))
+        }
+    }
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`zip shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
@@ -238,7 +259,7 @@ pub fn entry(bytes: &[u8]) -> Entry {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| zip_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translate_guarded;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
@@ -250,7 +271,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| zip_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translate_guarded;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),
