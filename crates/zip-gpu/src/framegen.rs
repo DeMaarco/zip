@@ -493,7 +493,10 @@ fn hudless_enabled() -> bool {
 }
 
 /// Number of dedicated HUD-less ring slots (covers triple-buffered in-flight presents).
-const HUDLESS_SLOTS: usize = 3;
+/// The presenter's lists sent ahead with frame generation are as many and
+/// taken in the same turn (`host.rs` `Host::framegen_slot`): a slot is
+/// written again only after the present that copied into it has run.
+pub(crate) const HUDLESS_SLOTS: usize = 3;
 
 /// Frame generation for one presenter: the proxy swap chain's context and
 /// the generator for the current sizes.

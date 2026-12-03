@@ -331,7 +331,7 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { zip_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
-    // Renderer port #2 (ZIP_PORT_DESCRIPTORS=1): the title's stores of
+    // Renderer port #2 (ZIP_PORT_DESCRIPTORS=0: off): the title's stores of
     // descriptor records tell the layer their slots.
     #[cfg(windows)]
     if execute && zip_hle::port_descriptors::on() {
@@ -342,7 +342,7 @@ pub fn run(
         let done = unsafe { apply(image.base(), size, zip_hle::port_descriptors::marks_address(), &SITES) };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
-        zip_hle::port_descriptors::hooked(image.base(), size, patched);
+        zip_hle::port_descriptors::hooked(image.base(), size, patched, SITES.len());
     }
     // The frame rate (ZIP_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (zip-gpu), and the title is given

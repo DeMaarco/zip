@@ -1,7 +1,8 @@
 //! Renderer port #2: the title's writes of descriptor records into its
 //! shader-visible heap say which slots they wrote, and the per-frame look at
-//! every changed heap page goes (`ZIP_PORT_DESCRIPTORS=1`, off by
-//! default; read in [`on`]).
+//! every changed heap page goes (on by default where every one of the
+//! title's stores was patched; `ZIP_PORT_DESCRIPTORS=0` off,
+//! `ZIP_PORT_DESCRIPTORS=1` on with some of them; read in [`on`]).
 //!
 //! What the title does (game_scarlett_master.exe; `zip-loader`'s
 //! `descriptor_sites` has the code): its placed shader-visible view heap is
@@ -37,11 +38,28 @@
 
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
-/// Whether renderer port #2 is on.
+/// Whether renderer port #2 is on: its stores are patched, and it stands
+/// for the heap's changed pages if they all were ([`hooked`]).
+///
+/// On by default since the run of 2026-12-02 on an RX 7700 XT: the look at
+/// the changed pages read 1.6-1.7 million slots and 50 MB a frame to find
+/// some 17,000 new records (12-13.5 ms a frame of its threads, 3.4-3.9 of
+/// them the submitting thread's wait): the heap is view memory, whose
+/// guards know a write by its 64 KiB block alone.
 pub fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    switch().is_none_or(|on| on)
+}
+
+/// `ZIP_PORT_DESCRIPTORS`: `Some(true)` asked for with `1`, `Some(false)`
+/// switched off with `0`, `None` not given.
+fn switch() -> Option<bool> {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #2.
-    *ON.get_or_init(|| std::env::var("ZIP_PORT_DESCRIPTORS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| match std::env::var("ZIP_PORT_DESCRIPTORS") {
+        Ok(v) if v.trim() == "0" => Some(false),
+        Ok(v) if v.trim() == "1" => Some(true),
+        _ => None,
+    })
 }
 
 /// What the patched stores read (`zip_loader::descriptor_sites`,
@@ -77,14 +95,26 @@ static IMAGE: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 /// Told by the launcher: `patched` of the title's record stores in the image
 /// at `base` (`size` bytes) mark their slots.
-pub fn hooked(base: usize, size: usize, patched: usize) {
+/// Of `sites` stores: with some left alone (another build of the title)
+/// the port stands for the changed pages only when asked for
+/// (`ZIP_PORT_DESCRIPTORS=1`): a writer it misses would be found by the
+/// fallback's few pages a frame alone.
+pub fn hooked(base: usize, size: usize, patched: usize, sites: usize) {
     IMAGE[0].store(base, Relaxed);
     IMAGE[1].store(size, Relaxed);
-    IMAGE[2].store(patched, Relaxed);
+    let whole = patched == sites || switch() == Some(true);
+    if patched > 0 && !whole {
+        tracing::warn!(
+            patched,
+            sites,
+            "renderer port 2: not all of the title's descriptor record stores were patched; the heap's changed pages are looked at as before (ZIP_PORT_DESCRIPTORS=1 uses the port anyway)"
+        );
+    }
+    IMAGE[2].store(if whole { patched } else { 0 }, Relaxed);
 }
 
 /// Whether [`take`] stands for the heap's changed pages: the switch is on and
-/// the stores were patched.
+/// the stores were patched ([`hooked`]).
 fn working() -> bool {
     on() && IMAGE[2].load(Relaxed) > 0
 }
@@ -594,7 +624,10 @@ pub(crate) fn line(frames: f64) {
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
     if !working() {
-        tracing::info!("renderer port 2 (ZIP_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!("renderer port 2: not working (not every store of the title's was patched); the heap's changed pages are looked at");
+        });
         return;
     }
     let writers = {
@@ -605,7 +638,7 @@ pub(crate) fn line(frames: f64) {
         v.into_iter().take(6).map(|(rip, n)| format!("{} {n}", writer_name(rip))).collect::<Vec<_>>().join(", ")
     };
     tracing::info!(
-        "renderer port 2 (ZIP_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
+        "renderer port 2 (ZIP_PORT_DESCRIPTORS=0: off) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
          of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,

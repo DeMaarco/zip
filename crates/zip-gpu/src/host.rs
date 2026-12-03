@@ -1336,13 +1336,18 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
 /// (staging, list scratch), shared with the processor (host copies of title
 /// memory) and the graphics card's own (indirect arguments, twins' copies).
 /// For the memory line: against what is alive, they show what was let go.
-/// Frame generation's present may go in a list sent ahead like any other
-/// (`ZIP_FRAMEGEN_AHEAD=1`). Off, it waits for the one list (a present
-/// sent ahead crashed some runs after 4 minutes); that wait was 11-49 ms a
-/// frame on an RX 9070.
+/// Frame generation's present goes in a list sent ahead, one of a turn of
+/// [`crate::framegen::HUDLESS_SLOTS`] ([`Host::framegen_slot`]).
+/// `ZIP_FRAMEGEN_AHEAD=0`: it waits for every flight and runs in the one
+/// list, as before; that wait was 11-49 ms a frame on an RX 9070 and 27 ms
+/// on an RX 7700 XT (the card idle while the submitting thread prepared the
+/// next frame). Sent ahead without a turn, the lists were as many as the
+/// presents in the air and each was reset as soon as its own flight had
+/// run, with frame generation's work for that present still behind it; one
+/// such run crashed after 4 minutes freeing objects.
 fn framegen_ahead() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ZIP_FRAMEGEN_AHEAD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ZIP_FRAMEGEN_AHEAD").is_none_or(|v| v != "0"))
 }
 
 /// Set once the title submits its first real 3D world frame (>= 200 draws/frame),
@@ -3365,8 +3370,15 @@ pub(crate) fn relay() -> bool {
 }
 
 /// Whether the pieces the relay fetches from the card's memory come over the
-/// card's copy queue (`ZIP_RELAY_COPY=1`) and not over the queue that
-/// draws.
+/// card's copy queue and not over the queue that draws (`ZIP_RELAY_COPY=0`:
+/// the drawing queue, as before).
+///
+/// On by default since the run of 2026-12-02 on an RX 7700 XT: the relay's
+/// thread waited 35-39 ms a frame for some 8 fetches of 31 MB behind the
+/// drawing queue's later work, of 42-46 ms landing a frame at 14-17 fps.
+/// A fetch of a copy that a later submission writes still goes behind it on
+/// the drawing queue (`fetchguard`), so the two queues never touch the same
+/// bytes at once.
 ///
 /// On the drawing queue a fetch runs behind whatever was sent meanwhile,
 /// and with the relay that is most of a frame: the thread that lands flights
@@ -3382,7 +3394,7 @@ pub(crate) fn relay() -> bool {
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ZIP_RELAY_COPY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ZIP_RELAY_COPY").is_none_or(|v| v != "0"))
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -4531,7 +4543,7 @@ fn late_line(frames: f64) {
         if relay_copy() {
             let g: Vec<f64> = fetchguard::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
-                "fetches of card copies' pieces per frame (ZIP_RELAY_COPY=1): {:.1} on the copy queue, {:.1} on the drawing \
+                "fetches of card copies' pieces per frame (ZIP_RELAY_COPY=0: all on the drawing queue): {:.1} on the copy queue, {:.1} on the drawing \
                  queue behind a submission in the air that writes the same copies; {:.1} waits of the drawing queue for a fetch",
                 g[0],
                 g[1],
@@ -10595,6 +10607,9 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// With frame generation sent ahead ([`framegen_ahead`]): the next of
+    /// the first [`crate::framegen::HUDLESS_SLOTS`] lists of `ahead` to use.
+    framegen_next: usize,
     hwnd: HWND,
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
@@ -11239,6 +11254,36 @@ mod present_status_tests {
 }
 
 impl Host {
+    /// With frame generation and presents sent ahead ([`framegen_ahead`]):
+    /// the place in `ahead` of the list for this present, the next of a
+    /// turn of [`crate::framegen::HUDLESS_SLOTS`] (`next`), made the first
+    /// time round. A list is used again, and reset, only once the present
+    /// after the one it last carried has run too: what it keeps alive (the
+    /// shown texture, the upscale's depth and motion, the HUD-less copy)
+    /// outlives frame generation's work for its present, which goes to the
+    /// queue at that present behind the list, and no more presents are in
+    /// the air than the HUD-less copies frame generation reads. Waits for
+    /// that flight alone when it has not run yet. `None` without a list.
+    fn framegen_slot(&self, ahead: &mut Vec<(HostList, u64)>, next: &mut usize) -> Option<usize> {
+        const TURN: usize = crate::framegen::HUDLESS_SLOTS;
+        let i = *next % TURN;
+        if i >= ahead.len() {
+            let list = self.new_list().ok()?;
+            list.close();
+            ahead.push((list, 0));
+            *next = ahead.len() % TURN;
+            return Some(ahead.len() - 1);
+        }
+        // The list used after this one (all made: this one is the oldest).
+        let after = ahead.get((i + 1) % TURN).map_or(0, |a| a.1);
+        let need = ahead[i].1.max(after);
+        if FINISHED.load(Ordering::Acquire) < need {
+            relay_wait(WHY_CARD_DONE, |_| FINISHED.load(Ordering::Acquire) >= need);
+        }
+        *next = (i + 1) % TURN;
+        Some(i)
+    }
+
     /// Shows `texture`, which is in `state` (a host state), as frame `frame`
     /// (saved if captures are on), optionally alpha-compositing a second
     /// `overlay` plane over it (Series S two-plane presentation), and returns
@@ -11358,10 +11403,13 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
             // Frame generation presents through its proxy from the one list
-            // upstream runs it with, not one sent ahead: in a sent-ahead
-            // list it crashed a run freeing objects (`bury`) after 4 minutes.
+            // upstream runs it with with `ZIP_FRAMEGEN_AHEAD=0`; else from
+            // a turn of lists sent ahead ([`Host::framegen_slot`]).
             let read_now = read_now || (p.framegen.is_some() && !framegen_ahead());
-            let slot = if late() && !read_now {
+            let slot = if late() && !read_now && p.framegen.is_some() {
+                let Presenter { ahead, framegen_next, .. } = &mut *p;
+                self.framegen_slot(ahead, framegen_next)
+            } else if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -11661,6 +11709,7 @@ impl Host {
                 tearing,
                 copy,
                 ahead: Vec::new(),
+                framegen_next: 0,
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
