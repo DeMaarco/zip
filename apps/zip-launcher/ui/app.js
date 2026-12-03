@@ -90,6 +90,15 @@ const SECTIONS = [
     ],
   },
   {
+    id: "computo", title: "Pipelines de cómputo", tag: "Experimental", rows: [
+      {
+        key: "compute_parts", type: "toggle", label: "Crear los pipelines de cómputo 0x218",
+        desc: "El juego crea así la mayoría de sus pipelines de cómputo; apagado, se queda sin ellos. Todavía no se traducen todos sus programas, así que la imagen puede salir rota o negra. El log dice cuántos se crean y cuáles fallan.",
+        env: "ZIP_COMPUTE_PARTS",
+      },
+    ],
+  },
+  {
     id: "diag", title: "Registro y diagnóstico", rows: [
       { key: "run_log", type: "toggle", label: "Guardar el log de la partida", desc: "En logs\\run.log; se conservan los de las 9 partidas anteriores (run.prev.log, run.prev2.log…).", env: "ZIP_LOG_FILE" },
       {

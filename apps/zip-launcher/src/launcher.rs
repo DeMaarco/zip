@@ -24,7 +24,7 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 20] = [
+const MANAGED_VARS: [&str; 21] = [
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
     "ZIP_FSR_PC",
@@ -37,6 +37,7 @@ const MANAGED_VARS: [&str; 20] = [
     "ZIP_LOG",
     "ZIP_PANEL",
     "ZIP_BVH_BUILDER",
+    "ZIP_COMPUTE_PARTS",
     "ZIP_DROP_LOG",
     "ZIP_DUMP_PSO",
     "ZIP_WC_NO_BACK",
@@ -416,6 +417,12 @@ pub struct Settings {
     /// (`zip_gpu::pipeline::builder_runs`), so its rays find something.
     /// Experimental: off unless asked for.
     ray_tracing: bool,
+    /// `ZIP_COMPUTE_PARTS=1`: the compute pipelines the title makes with
+    /// console device method 0x218 are made (`zip_gpu`'s
+    /// `device::create_compute_parts`); without it the title goes without
+    /// them. Experimental: about four in ten of their programs do not
+    /// translate yet, and the picture may come out broken or black.
+    compute_parts: bool,
     /// `ZIP_DROP_LOG=1`: the frame-rate lines also say why draws and
     /// dispatches were dropped (the ray-tracing builder's, when off, too).
     drop_log: bool,
@@ -460,6 +467,7 @@ impl Default for Settings {
             log_level: LogLevel::default(),
             stats_panel: true,
             ray_tracing: false,
+            compute_parts: false,
             drop_log: false,
             pso_dump: false,
             borderless: false,
@@ -1173,6 +1181,9 @@ impl Launcher {
         }
         if s.ray_tracing {
             env.push(("ZIP_BVH_BUILDER", "1".to_owned()));
+        }
+        if s.compute_parts {
+            env.push(("ZIP_COMPUTE_PARTS", "1".to_owned()));
         }
         if s.drop_log {
             env.push(("ZIP_DROP_LOG", "1".to_owned()));
@@ -2019,6 +2030,15 @@ mod tests {
         assert_eq!(bound(2.0).as_deref(), Some("2"));
         assert_eq!(bound(0.0), None);
         assert_eq!(bound(f32::NAN), None);
+    }
+
+    #[test]
+    fn the_compute_pipelines_of_parts_are_off_unless_asked_for() {
+        let mut l = launcher(Settings::default());
+        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_COMPUTE_PARTS"));
+        assert!(MANAGED_VARS.contains(&"ZIP_COMPUTE_PARTS"));
+        l.settings.compute_parts = true;
+        assert!(l.run_env().contains(&("ZIP_COMPUTE_PARTS", "1".to_owned())));
     }
 
     #[test]
