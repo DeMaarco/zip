@@ -576,13 +576,51 @@ fn compute_late_budget() -> Duration {
 /// make was waited for 400 ms in 17 frames one after the other, and 55 such
 /// waits of 400 ms fell in the first two and a half minutes (1.6 frames a
 /// second while they lasted).
-fn compute_wait_budget(critical: bool, waited_out: bool, full: Duration, late: Duration) -> Duration {
+fn compute_wait_budget(critical: bool, waited_out: bool, behind: bool, full: Duration, late: Duration) -> Duration {
     if critical || late.is_zero() {
         full
-    } else if waited_out {
+    } else if waited_out || behind {
         Duration::ZERO
     } else {
         full.min(late)
+    }
+}
+
+/// A compute dispatch that is not a critical one waited its whole late
+/// budget in vain: the workers are behind. Until the requested compute
+/// pipelines queued ahead of a new one are taken, a new one is not waited
+/// for either: it is behind them and is not made within the budget. With
+/// hundreds of pipelines queued and each new compute pipeline waited for
+/// once, every frame waited 400 ms for one and then dropped it all the same
+/// (590 ms a frame, 1.7 fps, 2026-12-03); the same waits held a cold run on
+/// an RX 7700 XT at 1.6 fps ([`compute_wait_budget`]). Cleared once no
+/// requested compute pipeline is queued ahead.
+/// `ZIP_COMPUTE_BEHIND_WAIT=1`: waited for anyway, as before.
+static COMPUTE_BEHIND: AtomicBool = AtomicBool::new(false);
+
+fn compute_behind_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIP_COMPUTE_BEHIND_WAIT").is_none_or(|v| v != "1"))
+}
+
+/// Whether requested compute pipelines other than `p` wait in the queue for
+/// a worker.
+fn compute_queued_ahead(p: &Pending) -> bool {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.compute.iter().any(|q| !std::ptr::eq(Arc::as_ptr(q), p))
+}
+
+/// Whether a new non-critical compute pipeline is behind the workers
+/// ([`COMPUTE_BEHIND`]); clears the mark when nothing is queued ahead.
+fn compute_is_behind(p: &Pending) -> bool {
+    if !compute_behind_on() || !COMPUTE_BEHIND.load(Ordering::Relaxed) {
+        return false;
+    }
+    if compute_queued_ahead(p) {
+        true
+    } else {
+        COMPUTE_BEHIND.store(false, Ordering::Relaxed);
+        false
     }
 }
 
@@ -602,7 +640,8 @@ fn wait(p: &Pending, frame: u64) {
                 .any(|s| s.hash == "61e54e90adccaf6a"));
     let (bucket, budget, shared) = if compute {
         let waited_out = p.waited_out.load(Ordering::Relaxed);
-        let b = compute_wait_budget(critical_compute, waited_out, compute_budget(), compute_late_budget());
+        let behind = !critical_compute && !waited_out && compute_is_behind(p);
+        let b = compute_wait_budget(critical_compute, waited_out, behind, compute_budget(), compute_late_budget());
         (2usize, b, !critical_compute && shared_budget())
     } else if screen {
         let waited_out = p.waited_out.load(Ordering::Relaxed);
@@ -651,6 +690,11 @@ fn wait(p: &Pending, frame: u64) {
     // budget partly spent by another thread has not waited it out.)
     if (screen || (compute && !critical_compute)) && left >= budget && waited >= left && p.made.get().is_none() {
         p.waited_out.store(true, Ordering::Relaxed);
+        if compute && compute_behind_on() && !COMPUTE_BEHIND.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "compute pipelines are behind: new ones are not waited for while others are queued ahead (ZIP_COMPUTE_BEHIND_WAIT=1: waited for)"
+            );
+        }
     }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -951,15 +995,34 @@ mod tests {
     #[test]
     fn a_compute_pipeline_waited_out_once_is_not_waited_for_again() {
         let (full, late) = (Duration::from_secs(10), Duration::from_millis(400));
-        assert_eq!(compute_wait_budget(false, false, full, late), late, "the first wait");
-        assert_eq!(compute_wait_budget(false, true, full, late), Duration::ZERO);
+        assert_eq!(compute_wait_budget(false, false, false, full, late), late, "the first wait");
+        assert_eq!(compute_wait_budget(false, true, false, full, late), Duration::ZERO);
         // A critical pass keeps the whole budget every time.
-        assert_eq!(compute_wait_budget(true, false, full, late), full);
-        assert_eq!(compute_wait_budget(true, true, full, late), full);
+        assert_eq!(compute_wait_budget(true, false, false, full, late), full);
+        assert_eq!(compute_wait_budget(true, true, false, full, late), full);
         // 0: the whole budget every frame, as before.
-        assert_eq!(compute_wait_budget(false, true, full, Duration::ZERO), full);
+        assert_eq!(compute_wait_budget(false, true, false, full, Duration::ZERO), full);
         // Never more than the whole one.
-        assert_eq!(compute_wait_budget(false, false, late, full), late);
+        assert_eq!(compute_wait_budget(false, false, false, late, full), late);
+    }
+
+    #[test]
+    fn a_new_compute_pipeline_behind_the_workers_is_not_waited_for() {
+        let (full, late) = (Duration::from_secs(10), Duration::from_millis(400));
+        assert_eq!(compute_wait_budget(false, false, true, full, late), Duration::ZERO);
+        // A critical pass is waited for all the same.
+        assert_eq!(compute_wait_budget(true, false, true, full, late), full);
+    }
+
+    #[test]
+    fn the_behind_mark_clears_when_nothing_is_queued_ahead() {
+        let p = Pending::new(Vec::new(), None);
+        COMPUTE_BEHIND.store(true, Ordering::Relaxed);
+        // (No requested compute pipeline is queued in this test.)
+        if !compute_queued_ahead(&p) {
+            assert!(!compute_is_behind(&p));
+            assert!(!COMPUTE_BEHIND.load(Ordering::Relaxed));
+        }
     }
 
     #[test]
