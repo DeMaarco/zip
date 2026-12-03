@@ -117,7 +117,7 @@ fn as_compute(parts: &[(u32, Vec<u8>)], root: &[u8]) -> String {
         Ok(Ok(host))
             if host.user_data_dwords() + 2 * host.root_cbvs.len() as u32
                 + (host.root_srvs.len() + host.root_uavs.len()) as u32
-                > 64 =>
+                > zip_shader::emit::ROOT_SIGNATURE_DWORDS =>
         {
             format!(
                 "read and lowered, but its root signature does not fit{constants}: {} user-data dwords and {} root views",

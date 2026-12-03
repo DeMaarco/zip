@@ -387,6 +387,33 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+
+    /// What the host's root signature for this shader alone takes of the 64
+    /// dwords D3D12 gives one, at most: the user data as root constants and
+    /// two dwords a root view (a view bound as a table of one takes one).
+    pub fn root_signature_dwords(&self) -> u32 {
+        let views = self.root_cbvs.len() + self.root_srvs.len() + self.root_uavs.len();
+        self.user_data_dwords() + 2 * views as u32
+    }
+}
+
+/// The dwords of a root signature on the host (D3D12).
+pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
+
+/// `run`'s shader, or where its root signature would not fit the host's
+/// ([`HostShader::root_signature_dwords`]) `run`'s again with the user data
+/// it reads placed densely (`lower::with_dense_user_data`): the host's words
+/// lie behind the console's layout otherwise, with what the program does not
+/// read of it between.
+fn fitting(run: impl Fn() -> Result<HostShader, ShaderError>) -> Result<HostShader, ShaderError> {
+    let shader = run()?;
+    if shader.root_signature_dwords() <= ROOT_SIGNATURE_DWORDS {
+        return Ok(shader);
+    }
+    match lower::with_dense_user_data(&run) {
+        Ok(dense) if dense.root_signature_dwords() < shader.root_signature_dwords() => Ok(dense),
+        _ => Ok(shader),
+    }
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -418,7 +445,7 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    fitting(|| match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
@@ -426,7 +453,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
             lower::with_masks_elsewhere(|| translate_plain(container))
         }
         other => other,
-    }
+    })
 }
 
 /// Combined vertex + primitive output byte size of an emitted mesh shader
@@ -618,7 +645,7 @@ pub fn emit_with_retries(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    match emit(c, native, p, st, io, res) {
+    fitting(|| match emit(c, native, p, st, io, res) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| emit(c, native, p, st, io, res))
         }
@@ -626,7 +653,7 @@ pub fn emit_with_retries(
             lower::with_masks_elsewhere(|| emit(c, native, p, st, io, res))
         }
         other => other,
-    }
+    })
 }
 
 /// Emits a program whose earlier stages already ran.

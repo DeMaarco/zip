@@ -260,6 +260,9 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// A VGPR of other uses is such a store too from its first save on, when every
 /// use from there is one of the two forms, in one block, and saves a lane
 /// before it restores it (a register free again after a wave reduction).
+/// So is one up to its first other use, where that is a write that does not
+/// read it (the store's register taken for a wave reduction at the program's
+/// end): the saves and restores before it.
 /// A register pair parked in two neighbouring lanes (a lane mask, a 64-bit
 /// address) moves as a pair (`s_mov_b64`) when every save and every restore
 /// of the two lanes come together, so a parked lane mask comes back as the
@@ -307,6 +310,8 @@ fn unspill(
     // per instruction the scalar codes it writes.
     let mut stores = [false; 256];
     let mut other: [Option<usize>; 256] = [None; 256]; // the last such use
+    // The first such use, and whether it reads the register.
+    let mut other_first: [Option<(usize, bool)>; 256] = [None; 256];
     let mut used = [false; 256];
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
@@ -344,7 +349,10 @@ fn unspill(
                 match reg {
                     Reg::S(c) => used[usize::from(c)] = true,
                     Reg::V(r) if park.is_some_and(|p| p.1 == r) => stores[usize::from(r)] = true,
-                    Reg::V(r) => other[usize::from(r)] = Some(parks.len()),
+                    Reg::V(r) => {
+                        other[usize::from(r)] = Some(parks.len());
+                        other_first[usize::from(r)].get_or_insert((parks.len(), k < n_reads));
+                    }
                     Reg::Scc => {}
                 }
             }
@@ -370,8 +378,23 @@ fn unspill(
                     saved.contains(&lane)
                 })
         });
-        let from = if late { first.unwrap_or(0) } else { parks.len() };
-        for park in &mut parks[..from] {
+        // The other way round: a store the compiler takes for an ordinary
+        // register once the last scalar is back (a wave reduction at the end of
+        // the program, whose result it reads with `v_readlane_b32` too). The
+        // first other use writes the register without reading it, so nothing
+        // ordinary reads what the store held: the saves and restores before it
+        // are the store's, those from it on the ordinary register's.
+        let early = (!late)
+            .then_some(other_first[reg])
+            .flatten()
+            .filter(|&(at, reads)| !reads && parks[..at].iter().any(|p| of(p).is_some()))
+            .map(|(at, _)| at);
+        let gone = match (late, early) {
+            (true, _) => 0..first.unwrap_or(0),
+            (false, Some(at)) => at..parks.len(),
+            (false, None) => 0..parks.len(),
+        };
+        for park in &mut parks[gone] {
             if of(park).is_some() {
                 *park = None;
             }
@@ -636,10 +659,14 @@ fn unspill(
 /// instructions between them. One of the two may hold a lane mask and the
 /// other a number, or a descriptor's dwords: what the first exclusive or
 /// leaves is then nothing any later stage can take, where the exchange
-/// itself is only two copies. The three become `s_mov t, a`, `s_mov a, b`,
-/// `s_mov b, t` through a register code the program does not use (from
+/// itself is only two copies. The three become `s_mov t, b`, `s_mov b, a`,
+/// `s_mov a, t` through a register code the program does not use (from
 /// [`PARKED`] up, past those [`unspill`] took), where nothing between them
-/// reads or writes the two registers and nothing reads the SCC they set.
+/// writes the two registers or reads `a` (the first one written, which holds
+/// neither value until the last) and nothing reads the SCC they set. `b` may
+/// be read between them: it holds its own value until the second and `a`'s
+/// from there, in the moves as in the exclusive ors (the compiler puts a copy
+/// of one half of it there).
 /// Returns the moves (index in `list`, destination code, source code) for
 /// `build` to put the codes into the decoded fields, as [`unspill`]'s.
 fn unswap(
@@ -668,9 +695,10 @@ fn unswap(
         let plain = |c: u8| c <= 105 - u8::from(wide) || c == VCC || (!wide && c == VCC + 1);
         (plain(*dst) && plain(x) && plain(y)).then_some((wide, *dst, x, y))
     }
-    // Per instruction: the scalar codes it reads or writes, and whether it
-    // reads or writes SCC.
+    // Per instruction: the scalar codes it reads, those it writes, and whether
+    // it reads or writes SCC.
     let mut touched: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let mut stored: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut scc: Vec<(bool, bool)> = Vec::with_capacity(list.len());
     let mut xors = Vec::with_capacity(list.len());
     let mut used = [false; 256];
@@ -681,6 +709,7 @@ fn unswap(
             return Vec::new();
         };
         let mut codes = Vec::new();
+        let mut put = Vec::new();
         let mut flags = (false, false);
         if let Some((reads, writes)) = effects {
             for &reg in &reads {
@@ -692,7 +721,7 @@ fn unswap(
             }
             for &reg in &writes {
                 match reg {
-                    Reg::S(c) => codes.push(c),
+                    Reg::S(c) => put.push(c),
                     Reg::Scc => flags.1 = true,
                     Reg::V(_) => {}
                 }
@@ -702,21 +731,23 @@ fn unswap(
         // for one from `PARKED` up).
         if let Ok(k) = parked.binary_search_by_key(&i, |m| m.0) {
             let pair = u8::from(name == "s_mov_b64");
-            for c in [parked[k].1, parked[k].2] {
-                codes.extend([c, c.saturating_add(pair)]);
-            }
+            put.extend([parked[k].1, parked[k].1.saturating_add(pair)]);
+            codes.extend([parked[k].2, parked[k].2.saturating_add(pair)]);
         }
-        for &c in &codes {
+        for &c in codes.iter().chain(&put) {
             used[usize::from(c)] = true;
         }
         xors.push(xor(inst, &fields));
         touched.push(codes);
+        stored.push(put);
         scc.push(flags);
     }
     let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
+    // Whether instruction `i` writes `a` or `b`, or reads `a`.
     let overlaps = |i: usize, wide: bool, a: u8, b: u8| {
         let n = 1 + u8::from(wide);
-        touched[i].iter().any(|&c| (a..a + n).contains(&c) || (b..b + n).contains(&c))
+        stored[i].iter().any(|&c| (a..a + n).contains(&c) || (b..b + n).contains(&c))
+            || touched[i].iter().any(|&c| (a..a + n).contains(&c))
     };
     // The next exclusive or of the two that writes `dst`, in the block, with
     // nothing on the way that touches them or reads SCC.
@@ -785,7 +816,7 @@ fn unswap(
             busy[t + d] = k + 1;
         }
         let t = t as u8;
-        edits.extend([(i, wide, t, a), (j, wide, a, b), (k, wide, b, t)]);
+        edits.extend([(i, wide, t, b), (j, wide, b, a), (k, wide, a, t)]);
         (taken[i], taken[j], taken[k]) = (true, true, true);
     }
     let field = |code: u8| if code < PARKED { u32::from(code) } else { 0 };

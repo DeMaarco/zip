@@ -372,6 +372,17 @@ fn cached_by(
         }
         if let Some((shader, made_by)) = bytes.as_deref().and_then(decode) {
             let ran = converter.ran.load(Ordering::Relaxed);
+            // One of an earlier build whose root signature the card refuses
+            // (more than its 64 dwords): translated again in its place, as a
+            // kept failure is; this build places its user data to fit.
+            if !ran
+                && made_by != source.as_bytes()
+                && shader.root_signature_dwords() > zip_shader::emit::ROOT_SIGNATURE_DWORDS
+            {
+                tracing::debug!(path = %path.display(), "shader of an earlier translator whose root signature does not fit; translating again");
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);
                 if refresh && old.is_none() {

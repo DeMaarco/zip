@@ -357,6 +357,9 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// With [`with_dense_user_data`]: where the dword of each console index
+    /// read so far lies in the host's user data.
+    user_places: HashMap<u32, u32>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     /// The cube array descriptors ([`cube`]), found at the first image
@@ -1710,6 +1713,26 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    /// Whether user-data dwords are placed one after the other as they are
+    /// first read ([`with_dense_user_data`]).
+    static DENSE_USER_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `translate` with the user-data dwords the program reads placed one
+/// after the other, in the order it first reads them, and not at the
+/// console's indices with the host's words behind them: the translation of a
+/// program whose root signature would not fit the host's 64 dwords, and only
+/// of such a program, so no program that fitted changes. Where a dword lies
+/// is the host's alone to say ([`UserData::index`]): what fills it is named
+/// by its root parameter and dword.
+pub(super) fn with_dense_user_data<R>(translate: impl FnOnce() -> R) -> R {
+    let before = DENSE_USER_DATA.replace(true);
+    let result = translate();
+    DENSE_USER_DATA.set(before);
+    result
+}
+
+thread_local! {
     /// Whether a mask operation on numbers read as data is the number it
     /// computes ([`with_mask_ops_on_numbers`]).
     static MASK_OPS_ON_NUMBERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2322,6 +2345,7 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            user_places: HashMap::new(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -2518,6 +2542,37 @@ impl<'a> Lower<'a> {
         if let Some(d) = a.dynamic {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
+        }
+        // Dword 2 of a descriptor of the view heap, each lane its own entry (the
+        // records of a buffer view, masked and compared with zero before the lane
+        // loads through that entry: whether there is a buffer there). The heap's
+        // memory holds no console descriptors here; whether the host knows a view
+        // at that slot does ([`super::shader::VIEW_ADDRESSES`]).
+        // shortcut: read as 0x7FFF_FFF0 where the slot's view has an address and 0
+        // where it has none, not as the view's records.
+        let heap = self.x.native.layout.get(a.param).is_some_and(|rp| rp.root == RootType::ResourceHeap);
+        if heap && n == 1 && sub.is_none() && a.dynamic.is_some() && a.offset.rem_euclid(32) == 8 {
+            use super::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
+            let i32t = self.s.t.i32;
+            let five = self.s.m.i32(5);
+            let slot = self.s.m.bin(c, Bin::LShr, off, five);
+            let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+            let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+            self.s.m.tag(slot, Tag::Clamp);
+            let three = self.s.m.i32(3);
+            let byte = self.s.m.bin(c, Bin::Shl, slot, three);
+            let base = self.s.m.i32(VIEW_ADDRESSES);
+            let byte = self.s.m.bin(c, Bin::Add, byte, base);
+            let h = self.s.root_srv_handle(SLOT_STRIDES);
+            let words = self.raw_dwords(h, byte, 2);
+            let c = self.cur;
+            let either = self.s.m.bin(c, Bin::Or, words[0], words[1]);
+            let zero = self.s.m.i32(0);
+            let there = self.s.m.cmp(c, pred::NE, either, zero);
+            let records = self.s.m.i32(0x7FFF_FFF0);
+            let x = self.s.m.select(c, there, records, zero);
+            self.write(inst, Reg::V(reg), x, guard);
+            return Ok(());
         }
         let h = if a.param == CODE {
             None
@@ -3171,7 +3226,18 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
-        let user_data = self.user_reads.values().copied().collect();
+        let user_data = if DENSE_USER_DATA.get() {
+            // (A dword noted and never loaded has no place, and needs none.)
+            let mut placed: Vec<UserData> = self
+                .user_reads
+                .values()
+                .filter_map(|u| Some(UserData { index: *self.user_places.get(&u.index)?, ..*u }))
+                .collect();
+            placed.sort_by_key(|u| u.index);
+            placed
+        } else {
+            self.user_reads.values().copied().collect()
+        };
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
@@ -3638,6 +3704,12 @@ impl<'a> Lower<'a> {
 
     /// User-data dword `index`, loaded in the entry block.
     fn user_at(&mut self, index: u32) -> V {
+        let index = if DENSE_USER_DATA.get() {
+            let next = self.user_places.len() as u32;
+            *self.user_places.entry(index).or_insert(next)
+        } else {
+            index
+        };
         self.s.user_data = self.s.user_data.max(index + 1);
         let h = match self.user_data {
             Some(h) => h,
@@ -5036,6 +5108,45 @@ impl<'a> Lower<'a> {
         stale(v) || self.pair_high(v).is_some_and(stale)
     }
 
+    /// Whether the scalar value `v` is a dword a scalar load brought from memory, or
+    /// one of four or more registers in a row read back from the lanes of one vector
+    /// register in its block: a descriptor's dwords, parked there while the registers
+    /// held something else.
+    fn loaded(&self, v: Value) -> bool {
+        let Some(&d) = self.def_block.get(&v) else { return false };
+        let insts = &self.x.p.blocks[d].insts;
+        let Some(inst) = insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)) else { return false };
+        if inst.name().starts_with("s_load_dword") || inst.name().starts_with("s_buffer_load_dword") {
+            return true;
+        }
+        if inst.name() != "v_readlane_b32" {
+            return false;
+        }
+        let from = |i: &Inst| i.reads.iter().find_map(|r| matches!(r.0, Reg::V(_)).then_some(r.0));
+        let to = |i: &Inst| i.writes.iter().find_map(|w| if let Reg::S(n) = w.0 { Some(n) } else { None });
+        let (Some(vector), Some(own)) = (from(inst), to(inst)) else { return false };
+        let read: Vec<u8> = insts
+            .iter()
+            .filter(|i| i.name() == "v_readlane_b32" && from(i) == Some(vector))
+            .filter_map(to)
+            .collect();
+        let has = |n: i32| u8::try_from(n).is_ok_and(|n| read.contains(&n));
+        let own = i32::from(own);
+        let below = (1..4).take_while(|k| has(own - k)).count();
+        let above = (1..4).take_while(|k| has(own + k)).count();
+        below + above >= 3
+    }
+
+    /// Whether the scalar value `v` is what `s_mov_b32` or `s_mov_b64` of zero wrote.
+    fn moved_zero(&self, v: Value) -> bool {
+        let Some(&d) = self.def_block.get(&v) else { return false };
+        self.x.p.blocks[d].insts.iter().any(|i| {
+            i.writes.iter().any(|w| w.1 == v)
+                && matches!(i.name(), "s_mov_b32" | "s_mov_b64")
+                && matches!(&i.fields, Fields::Sop { src, .. } if matches!(src[..], [Operand::Const(128)]))
+        })
+    }
+
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
             Atom::Lane(v) => self.lane_bits.get(&v).copied().ok_or_else(|| {
@@ -5103,6 +5214,9 @@ impl<'a> Lower<'a> {
                 Ok(self.s.m.bool(false))
             }
             Atom::Opaque(v) if self.no_lanes(v) => Ok(self.s.m.bool(false)),
+            // A register cleared as a number (`s_mov 0`) on one way into a join where
+            // another way brings a lane mask in it: no lane.
+            Atom::Opaque(v) if self.moved_zero(v) => Ok(self.s.m.bool(false)),
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
             Atom::Opaque(v) if self.console_lanes => {
@@ -14722,7 +14836,15 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                     let from = self.tail[d].ok_or_else(|| unsupported(offset, ELSEWHERE))?;
-                    let bit = self.atom(Atom::Opaque(x), from).map_err(|_| unsupported(offset, ELSEWHERE))?;
+                    let bit = match self.atom(Atom::Opaque(x), from) {
+                        Ok(bit) => bit,
+                        // What a load from memory brought (a descriptor's dwords, a
+                        // buffer's) into a register that holds a lane mask on the
+                        // other ways: a number there, and no mask to have lanes.
+                        // shortcut: taken for no lanes without following its readers.
+                        Err(_) if self.loaded(x) => self.s.m.bool(false),
+                        Err(_) => return Err(unsupported(offset, ELSEWHERE)),
+                    };
                     let v = self.carry(bit, d, q, &dominates);
                     self.carried.insert((x, qb), v);
                 }

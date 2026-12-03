@@ -977,6 +977,44 @@ impl<'a> Lanes<'a> {
                 } else {
                     None
                 };
+                // One half of a wave64 mask turned over by itself (`s_not_b32 vcc_hi,
+                // vcc_hi` after a compare into VCC: the lanes of the upper half whose
+                // index names the lower half, where the compiler gathers across a wave
+                // of 64 with two permutes of 32): the mask before, its lanes of that
+                // half the other way.
+                let turned = if p.wave64 && lo != hi {
+                    let source = |d: Option<(usize, usize)>| {
+                        let inst = def(d)?;
+                        (inst.name() == "s_not_b32").then_some(())?;
+                        match inst.reads.as_slice() {
+                            [(Reg::S(_), from)] => Some(*from),
+                            _ => None,
+                        }
+                    };
+                    match (source(lo), source(hi)) {
+                        (None, Some(from)) => Some(((k.0, from), 0xFFFF_FFFF_0000_0000u64)),
+                        (Some(from), None) => Some(((from, k.1), 0x0000_0000_FFFF_FFFFu64)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let turned = match turned {
+                    Some((before, half)) if before != k => {
+                        let (m, derived) = self.mask(before);
+                        let half = self.b.atom(Atom::Constant(half), 0);
+                        // m xor half
+                        let (nm, nh) = (self.b.not(m), self.b.not(half));
+                        let (a, b) = (self.b.and(m, nh), self.b.and(nm, half));
+                        Some((self.b.or(a, b), derived))
+                    }
+                    _ => None,
+                };
+                if let Some((m, derived)) = turned {
+                    let cache = if derived { &mut self.masks } else { &mut self.other };
+                    cache.insert(k, m);
+                    return (m, derived);
+                }
                 let m = match (lo, hi) {
                     _ if halves.is_some() => halves.map(|lanes| match lanes {
                         0 => Bool::FALSE,
