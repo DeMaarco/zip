@@ -80,6 +80,9 @@ fn guessed(lately: &HashMap<(u64, u32), u64>, now: u64, copy: u64, piece: u32) -
 pub(super) struct Ahead {
     buffer: ID3D12Resource,
     data: usize,
+    /// The submission's send number, held ([`crate::shadow::relay_hold`])
+    /// until the buffer is given back: the merge keeps out sends after it.
+    sent_as: u64,
     /// Copy, from, to (offsets in the copy), where in the buffer.
     pieces: Vec<(Arc<Shadow>, usize, usize, u64)>,
 }
@@ -97,7 +100,7 @@ impl Ahead {
 impl Host {
     /// For the plan's compared ranges: the pieces guessed to change, and a
     /// buffer for them. `None`: nothing guessed, or off.
-    pub(super) fn prefetch_plan(&self, ranges: &[CardRange]) -> Option<Ahead> {
+    pub(super) fn prefetch_plan(&self, ranges: &[CardRange], sent_as: u64) -> Option<Ahead> {
         if !on() {
             return None;
         }
@@ -136,7 +139,10 @@ impl Host {
                 (buffer, data as usize)
             }
         };
-        Some(Ahead { buffer, data, pieces })
+        // Before any later submission's sends are noted and old notes
+        // dropped (`crate::shadow::card_dirty`, under the same lock).
+        crate::shadow::relay_hold(sent_as);
+        Some(Ahead { buffer, data, sent_as, pieces })
     }
 }
 
@@ -158,6 +164,7 @@ pub(super) unsafe fn record(list: &ID3D12GraphicsCommandList, ahead: &Ahead) {
 
 /// The plan is done with: its buffer is kept for the next.
 pub(super) fn give_back(ahead: Ahead) {
+    crate::shadow::relay_release(ahead.sent_as);
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if pool.len() < POOL_MOST {
         pool.push((ahead.buffer, ahead.data));

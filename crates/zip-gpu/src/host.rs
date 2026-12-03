@@ -5614,7 +5614,7 @@ impl Host {
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
             let _p2_cmp = crate::phase2_prof::span(crate::phase2_prof::t::CB_COMPARE);
-            plan.ahead = self.prefetch_plan(&plan.ranges);
+            plan.ahead = self.prefetch_plan(&plan.ranges, plan.sent_as);
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };

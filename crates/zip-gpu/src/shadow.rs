@@ -814,7 +814,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         std::mem::take(&mut *q)
     };
     let mut out = Vec::with_capacity(pending.len());
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let fetched = relay_forgettable();
     for weak in pending {
         let Some(shadow) = weak.upgrade() else {
             continue;
@@ -1142,6 +1142,36 @@ static RELAY_FETCHED: AtomicU64 = AtomicU64::new(0);
 /// merged ([`RELAY_FETCHED`]).
 pub(crate) fn relay_fetched(number: u64) {
     RELAY_FETCHED.fetch_max(number, Ordering::AcqRel);
+}
+
+/// With [`relay`]: send numbers of bytes brought down ahead and not merged
+/// yet (`crate::host`'s prefetch), each with how many hold it. Such bytes
+/// are merged as after their own submission's send, which may be older
+/// than [`RELAY_FETCHED`]: the notes of later sends are kept for them.
+static RELAY_HELD: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+
+/// Bytes merged as after send `number` are still to come: notes of sends
+/// after it are kept until [`relay_release`].
+pub(crate) fn relay_hold(number: u64) {
+    *RELAY_HELD.lock().unwrap_or_else(|e| e.into_inner()).entry(number).or_insert(0) += 1;
+}
+
+/// What [`relay_hold`] held for `number` is merged (or dropped).
+pub(crate) fn relay_release(number: u64) {
+    let mut held = RELAY_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = held.get_mut(&number) {
+        *n -= 1;
+        if *n == 0 {
+            held.remove(&number);
+        }
+    }
+}
+
+/// The notes of sends up to this are of no use to any merge still to come.
+fn relay_forgettable() -> u64 {
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let held = RELAY_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.keys().next().map_or(fetched, |&oldest| fetched.min(oldest))
 }
 
 /// With [`relay`]: how many submissions that are not copied back yet
