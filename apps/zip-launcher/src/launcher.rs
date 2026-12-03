@@ -24,7 +24,7 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 23] = [
+const MANAGED_VARS: [&str; 24] = [
     "ZIP_PIPELINE_BOOK",
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
@@ -48,6 +48,7 @@ const MANAGED_VARS: [&str; 23] = [
     "ZIP_MOUSE_SENS",
     "ZIP_MOUSE_INVERT_Y",
     "ZIP_FRAME_INTERVAL_MS",
+    "ZIP_INPLACE_PROBE",
 ];
 /// `zip`'s mouse-look sensitivity when `ZIP_MOUSE_SENS` is unset
 /// (`zip_hle`'s `gameinput::mouse_sens`); the launcher sends it only when
@@ -433,6 +434,11 @@ pub struct Settings {
     /// `ZIP_DROP_LOG=1`: the frame-rate lines also say why draws and
     /// dispatches were dropped (the ray-tracing builder's, when off, too).
     drop_log: bool,
+    /// `ZIP_INPLACE_PROBE=1`: at the start, whether the card opens title
+    /// memory as its own without a copy (`zip_gpu::inplace::probe`), and at
+    /// 30 and 150 seconds the census of which title memory could be opened.
+    /// Lines `in place` of the run log.
+    inplace_probe: bool,
     /// `ZIP_DUMP_PSO=<root>\cache\pso-dump`: each distinct description the
     /// title hands device methods 0x1c8 and 0x218 saved as a file.
     pso_dump: bool,
@@ -477,6 +483,7 @@ impl Default for Settings {
             compute_parts: false,
             no_depth_twins: false,
             drop_log: false,
+            inplace_probe: false,
             pso_dump: false,
             borderless: false,
             kbm_pc: false,
@@ -1221,6 +1228,9 @@ impl Launcher {
         }
         if s.drop_log {
             env.push(("ZIP_DROP_LOG", "1".to_owned()));
+        }
+        if s.inplace_probe {
+            env.push(("ZIP_INPLACE_PROBE", "1".to_owned()));
         }
         if s.pso_dump {
             env.push(("ZIP_DUMP_PSO", display(&self.pso_dump_dir())));
@@ -2140,6 +2150,15 @@ mod tests {
         assert!(MANAGED_VARS.contains(&"ZIP_DROP_LOG"));
         l.settings.drop_log = true;
         assert!(l.run_env().contains(&("ZIP_DROP_LOG", "1".to_owned())));
+    }
+
+    #[test]
+    fn the_in_place_probe_is_off_unless_asked_for() {
+        let mut l = launcher(Settings::default());
+        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_INPLACE_PROBE"));
+        assert!(MANAGED_VARS.contains(&"ZIP_INPLACE_PROBE"));
+        l.settings.inplace_probe = true;
+        assert!(l.run_env().contains(&("ZIP_INPLACE_PROBE", "1".to_owned())));
     }
 
     /// `ZIP_WC_NO_BACK` left textures the GPU writes black (what shaders

@@ -119,6 +119,7 @@ const SECTIONS = [
       { key: "stats_panel", type: "toggle", label: "Panel de estadísticas al arrancar", desc: "FPS, tiempos por fotograma, CPU, VRAM y sensores. F3 cambia de vista.", env: "ZIP_PANEL" },
       { key: "unimplemented", type: "seg", label: "Funciones sin implementar", desc: "Qué hace zip cuando el juego llama a algo que todavía no tiene." },
       { key: "drop_log", type: "toggle", label: "Registrar dibujos descartados", desc: "Cada 5 s el log dice por qué se descartaron dibujos. Cuesta algo de rendimiento.", env: "ZIP_DROP_LOG" },
+      { key: "inplace_probe", type: "toggle", label: "Sondear memoria sin copia", desc: "Al arrancar comprueba si la tarjeta abre la memoria del juego sin copiarla, y a los 30 y 150 s dice qué memoria se podría abrir. Juega al menos 3 minutos.", env: "ZIP_INPLACE_PROBE" },
       { key: "pso_dump", type: "toggle", label: "Volcar los pipelines 0x1c8 / 0x218", desc: "En cache\\pso-dump, para estudiar su formato. Son datos del juego: no los subas al repositorio.", env: "ZIP_DUMP_PSO" },
     ],
   },
