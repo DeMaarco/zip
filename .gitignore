@@ -9,6 +9,9 @@
 # Build output
 /target/
 /tests/fixtures/*/target/
+# The launcher's icon (drawn by its build.rs) and Tauri's generated schemas.
+/apps/zip-launcher/icons/
+/apps/zip-launcher/gen/
 /tools/launcher/bin/
 /tools/launcher/obj/
 /dist/

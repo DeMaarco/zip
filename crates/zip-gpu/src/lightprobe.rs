@@ -1,8 +1,7 @@
 //! Diagnostics of the picture's light, frame by frame
-//! (`ZIP_LIGHT_PROBE=<file.csv>`): what the title's exposure programs
-//! and the stand-in for the indirect light (`crate::ambient`) hold, written
-//! by the card into a ring of records the processor reads a few frames
-//! later, one line a frame.
+//! (`ZIP_LIGHT_PROBE=<file.csv>`): what the title's exposure programs hold,
+//! written by the card into a ring of records the processor reads a few
+//! frames later, one line a frame.
 //!
 //! What the title does (programs by their names in the containers):
 //! - `PS_CalculateExposure` (one 1x1 target a frame) moves the exposure
@@ -11,13 +10,9 @@
 //!   title sets (both -5.5 in the two recorded frames: a fixed exposure).
 //!   Read here: its inputs, the average luminance (1x1) and the exposure of
 //!   the frame before (1x1: exposure, its log, the target).
-//! - The stand-in's slow mean of the light surfaces send out, and the mean
-//!   luminance over sampled pixels of what the title's resolve left, what
-//!   the stand-in found, and what was written.
 //!
 //! Columns: frame, ms since start, average luminance (4), exposure before
-//! (4), sampled pixels, title's resolve
-//! mean, stand-in mean, written mean, stand-in slow mean (rgb).
+//! (4).
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -56,7 +51,7 @@ fn file() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
         let mut f = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
         let _ = writeln!(
             f,
-            "frame,ms,avg0,avg1,avg2,avg3,exp,logexp,target,exp3,samples,title,standin,written,mean_r,mean_g,mean_b"
+            "frame,ms,avg0,avg1,avg2,avg3,exp,logexp,target,exp3"
         );
         tracing::info!(path = %std::path::Path::new(&path).display(), "light probe: a line a frame (ZIP_LIGHT_PROBE)");
         Some(Mutex::new(f))
@@ -69,7 +64,7 @@ pub(crate) fn on() -> bool {
     file().is_some()
 }
 
-const RS_EXPOSURE: &str = "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), UAV(u0), UAV(u1), UAV(u2)";
+const RS_EXPOSURE: &str = "RootConstants(num32BitConstants=1, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), UAV(u0)";
 /// Dwords a record; records in the ring.
 const RECORD: u64 = 64;
 const RING: u64 = 64;
@@ -77,27 +72,17 @@ const RING: u64 = 64;
 const LAG: u64 = 16;
 
 const SOURCE: &str = r#"
-cbuffer Set : register(b0) { uint record; uint cells; uint has_stats; uint unused; };
+cbuffer Set : register(b0) { uint record; };
 RWByteAddressBuffer ring : register(u0);
 #ifdef EXPOSURE
 Texture2D<float4> average : register(t0);
 Texture2D<float4> before : register(t1);
-RWByteAddressBuffer stats : register(u1);
-RWStructuredBuffer<float4> mean : register(u2);
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void exposure() {
     uint at = record * 256;
     ring.Store4(at, asuint(average.Load(int3(0, 0, 0))));
     ring.Store4(at + 16, asuint(before.Load(int3(0, 0, 0))));
-    if (has_stats != 0) {
-        ring.Store4(at + 64, stats.Load4(0));
-        stats.Store4(0, uint4(0, 0, 0, 0));
-        ring.Store4(at + 80, asuint(mean[cells]));
-    } else {
-        ring.Store4(at + 64, uint4(0, 0, 0, 0));
-        ring.Store4(at + 80, uint4(0, 0, 0, 0));
-    }
     ring.Store(at + 252, record + 1);
 }
 #endif
@@ -173,15 +158,12 @@ fn write_old(pass: &Pass, now: u64) {
     }
     let f = |i: usize| f32::from_bits(words[i]);
     let ms = WHEN[slot as usize].load(Relaxed);
-    let samples = words[16];
-    let mean = |i: usize| if samples == 0 { 0.0 } else { f64::from(words[i]) / 256.0 / f64::from(samples) };
     if let Some(file) = file() {
         let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
         let _ = writeln!(
             file,
-            "{old},{ms},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{samples},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5}",
-            f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7),
-            mean(17), mean(18), mean(19), f(20), f(21), f(22)
+            "{old},{ms},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4}",
+            f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7)
         );
         if old % 64 == 0 {
             let _ = file.flush();
@@ -201,8 +183,7 @@ pub(crate) fn after_exposure(list: &HostList, average: D3D12_GPU_DESCRIPTOR_HAND
     let n = ASKED.fetch_add(1, Relaxed);
     WHEN[(n % RING) as usize].store(crate::host::now_ms(), Relaxed);
     write_old(pass, n);
-    let stats = crate::ambient::probe_buffers();
-    let words = [(n % RING) as u32, crate::ambient::CELLS_AT, u32::from(stats.is_some()), 0];
+    let record = (n % RING) as u32;
     list.keep(&pass.ring);
     let l = &list.list;
     // SAFETY: an open list with the views' heap set; buffers kept.
@@ -210,20 +191,10 @@ pub(crate) fn after_exposure(list: &HostList, average: D3D12_GPU_DESCRIPTOR_HAND
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.exposure.0);
         l.SetPipelineState(&pass.exposure.1);
-        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstant(0, record, 0);
         l.SetComputeRootDescriptorTable(1, average);
         l.SetComputeRootDescriptorTable(2, before);
         l.SetComputeRootUnorderedAccessView(3, pass.ring.GetGPUVirtualAddress());
-        let (a, b) = match &stats {
-            Some((stats, cells)) => {
-                list.keep(stats);
-                list.keep(cells);
-                (stats.GetGPUVirtualAddress(), cells.GetGPUVirtualAddress())
-            }
-            None => (pass.ring.GetGPUVirtualAddress(), pass.ring.GetGPUVirtualAddress()),
-        };
-        l.SetComputeRootUnorderedAccessView(4, a);
-        l.SetComputeRootUnorderedAccessView(5, b);
         l.Dispatch(1, 1, 1);
         uav_barrier(l);
     }

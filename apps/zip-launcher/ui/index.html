@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>zip</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="titlebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <span class="wordmark" data-tauri-drag-region>zip</span>
+      <span class="version" id="version" data-tauri-drag-region></span>
+    </div>
+    <div class="winbtns">
+      <button class="winbtn" id="win-min" aria-label="Minimizar">
+        <svg viewBox="0 0 10 10"><path d="M0 5h10"/></svg>
+      </button>
+      <button class="winbtn" id="win-max" aria-label="Maximizar">
+        <svg viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9"/></svg>
+      </button>
+      <button class="winbtn close" id="win-close" aria-label="Cerrar">
+        <svg viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <section class="game" id="game">
+        <div class="game-label">Juego</div>
+        <div class="game-name" id="game-name">Sin elegir</div>
+        <div class="game-path" id="game-path">Elige el ejecutable para empezar</div>
+        <button class="btn small" id="pick-game">Elegir…</button>
+      </section>
+
+      <nav class="nav" id="nav"></nav>
+
+      <div class="side-foot">
+        <div class="cache-line" id="cache-line">
+          <span class="dot" id="cache-dot"></span>
+          <span id="cache-text">Caché</span>
+        </div>
+        <div class="side-links">
+          <button class="link" data-folder="logs">Logs</button>
+          <button class="link" data-folder="cache">Caché</button>
+          <button class="link danger" id="clear-cache">Borrar caché</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="content" id="content"></main>
+  </div>
+
+  <footer class="actionbar">
+    <div class="readiness" id="readiness">
+      <button class="issue" id="issue" hidden>
+        <span class="issue-text" id="issue-text"></span>
+        <span class="issue-more" id="issue-more"></span>
+      </button>
+      <div class="ready" id="ready" hidden>
+        <span class="dot ok"></span><span>Listo para iniciar</span>
+      </div>
+      <div class="running" id="running" hidden>
+        <span class="dot live"></span>
+        <span id="running-text">En marcha</span>
+        <button class="link" id="show-output">Salida</button>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn" id="preload">Precargar shaders</button>
+      <button class="btn primary" id="start">Iniciar</button>
+    </div>
+  </footer>
+
+  <div class="issues-pop" id="issues-pop" hidden></div>
+  <div class="toast" id="toast" hidden></div>
+
+  <!-- The loading screen of the preload. -->
+  <div class="overlay" id="loading" hidden>
+    <div class="loading">
+      <div class="loading-head">
+        <div class="eyebrow" id="ld-eyebrow">Preparando</div>
+        <ol class="steps">
+          <li id="ld-step-shaders"><span class="step-n">01</span>Shaders</li>
+          <li id="ld-step-pipelines"><span class="step-n">02</span>Pipelines</li>
+        </ol>
+      </div>
+
+      <div class="counter">
+        <span class="count" id="ld-count">0</span>
+        <span class="total" id="ld-total"></span>
+      </div>
+      <div class="unit" id="ld-unit">shaders traducidos</div>
+
+      <div class="bar" id="ld-bar"><div class="bar-fill" id="ld-fill"></div></div>
+
+      <div class="meta">
+        <span id="ld-elapsed">0:00</span>
+        <span id="ld-rate"></span>
+        <span id="ld-eta"></span>
+      </div>
+
+      <div class="done-summary" id="ld-summary" hidden></div>
+      <div class="ld-message" id="ld-message" hidden></div>
+
+      <div class="loading-actions">
+        <button class="link" id="ld-details-toggle">Ver detalles</button>
+        <div class="spacer"></div>
+        <button class="btn" id="ld-cancel">Cancelar</button>
+        <button class="btn" id="ld-close" hidden>Cerrar</button>
+        <button class="btn primary" id="ld-start" hidden>Iniciar</button>
+      </div>
+
+      <pre class="log" id="ld-log" hidden></pre>
+    </div>
+  </div>
+
+  <!-- What zip printed while it runs. -->
+  <div class="drawer" id="output" hidden>
+    <div class="drawer-head">
+      <span>Salida de zip</span>
+      <span class="muted" id="output-state"></span>
+      <div class="spacer"></div>
+      <button class="link" id="output-close">Cerrar</button>
+    </div>
+    <pre class="log" id="output-log"></pre>
+  </div>
+
+  <!-- The cache's clearing, confirmed. -->
+  <div class="overlay dim" id="confirm" hidden>
+    <div class="dialog" role="dialog" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">¿Borrar la caché?</h2>
+      <p id="confirm-size"></p>
+      <p class="muted">Se conserva la lista de pipelines que usa el juego (unos KB), para que zip los vuelva a
+        crear mientras carga. Aun así la próxima partida tardará más en arrancar: «Precargar shaders» lo
+        adelanta. Las partidas guardadas no se tocan.</p>
+      <div class="dialog-actions">
+        <button class="btn" id="confirm-cancel">Cancelar</button>
+        <button class="btn danger" id="confirm-ok">Borrar</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="mock.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -427,6 +427,13 @@ pub fn run(
 }
 
 /// Every shader found into the cache runs translate from.
+/// How often `zip shaders` and `zip warm` print how far they are: every
+/// 1000, or every 50 with `ZIP_PROGRESS` set (the launcher's loading
+/// screen, which reads those lines).
+pub(crate) fn progress_every() -> usize {
+    if std::env::var_os("ZIP_PROGRESS").is_some() { 50 } else { 1000 }
+}
+
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
     let cfg = zip_core::Config::load()?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
@@ -462,7 +469,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
                             match made {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
+                                    if n.is_multiple_of(progress_every()) {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     }
                                 }

@@ -71,11 +71,11 @@ Si quieres ayudar a mejorar Zip, el lanzador puede enviar el registro al termina
 
 ## Empezar
 
-Necesitas Windows 10 u 11, [Rust](https://rustup.rs) y tu propio volcado del título.
+Necesitas Windows 10 u 11 (con el runtime WebView2, que Windows 11 ya trae), [Rust](https://rustup.rs) y tu propio volcado del título.
 
 1. Copia `zip.example.toml` a `zip.toml` y apunta `game_dir` a tu volcado, fuera del repositorio.
 2. Ejecuta `build.cmd`. Compila Zip y el lanzador y descarga las DLL de FidelityFX.
-3. Abre `zip-launcher.exe` y elige resolución, FSR y consola (Series S o Series X).
+3. Abre `zip-launcher.exe`, elige el juego, pulsa «Precargar shaders» y espera a que la pantalla de carga termine. Después elige resolución, FSR y consola (Series S o Series X) e inicia.
 
 El repositorio no contiene ni acepta archivos del título: `cargo xtask policy` lo comprueba en cada commit.
 
