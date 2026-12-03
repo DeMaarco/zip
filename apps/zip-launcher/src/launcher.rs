@@ -24,7 +24,7 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 22] = [
+const MANAGED_VARS: [&str; 23] = [
     "ZIP_PIPELINE_BOOK",
     "ZIP_OUTPUT",
     "ZIP_FSR_4K",
@@ -39,6 +39,7 @@ const MANAGED_VARS: [&str; 22] = [
     "ZIP_PANEL",
     "ZIP_BVH_BUILDER",
     "ZIP_COMPUTE_PARTS",
+    "ZIP_DEPTH_TWINS",
     "ZIP_DROP_LOG",
     "ZIP_DUMP_PSO",
     "ZIP_WC_NO_BACK",
@@ -424,6 +425,11 @@ pub struct Settings {
     /// them. Experimental: about four in ten of their programs do not
     /// translate yet, and the picture may come out broken or black.
     compute_parts: bool,
+    /// `ZIP_DEPTH_TWINS=0`: depth textures the title also writes as
+    /// unordered access get no colour twin (`zip_gpu::resource::twin_texture`),
+    /// so those writes are lost. A test: whether the streaks in the light of
+    /// local lights come from the twins (run on the 7700 XT).
+    no_depth_twins: bool,
     /// `ZIP_DROP_LOG=1`: the frame-rate lines also say why draws and
     /// dispatches were dropped (the ray-tracing builder's, when off, too).
     drop_log: bool,
@@ -469,6 +475,7 @@ impl Default for Settings {
             stats_panel: true,
             ray_tracing: false,
             compute_parts: false,
+            no_depth_twins: false,
             drop_log: false,
             pso_dump: false,
             borderless: false,
@@ -1208,6 +1215,9 @@ impl Launcher {
         }
         if s.compute_parts {
             env.push(("ZIP_COMPUTE_PARTS", "1".to_owned()));
+        }
+        if s.no_depth_twins {
+            env.push(("ZIP_DEPTH_TWINS", "0".to_owned()));
         }
         if s.drop_log {
             env.push(("ZIP_DROP_LOG", "1".to_owned()));
@@ -2103,6 +2113,15 @@ mod tests {
         assert!(MANAGED_VARS.contains(&"ZIP_COMPUTE_PARTS"));
         l.settings.compute_parts = true;
         assert!(l.run_env().contains(&("ZIP_COMPUTE_PARTS", "1".to_owned())));
+    }
+
+    #[test]
+    fn depth_twins_stay_unless_asked_off() {
+        let mut l = launcher(Settings::default());
+        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_DEPTH_TWINS"));
+        assert!(MANAGED_VARS.contains(&"ZIP_DEPTH_TWINS"));
+        l.settings.no_depth_twins = true;
+        assert!(l.run_env().contains(&("ZIP_DEPTH_TWINS", "0".to_owned())));
     }
 
     #[test]

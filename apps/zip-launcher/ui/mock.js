@@ -8,7 +8,7 @@ if (!window.__TAURI__) {
   const settings = {
     game_exe: "D:\\Games\\Title\\Title.exe", console: "series-x", unimplemented: "trap", execute: true,
     output: "2560x1440", fsr_version: "fsr4", fsr_quality: "quality", frame_gen: false, frame_gen_version: "fsr3",
-    run_log: true, send_logs: false, install_id: "", log_level: "info", stats_panel: true, ray_tracing: false, compute_parts: false,
+    run_log: true, send_logs: false, install_id: "", log_level: "info", stats_panel: true, ray_tracing: false, compute_parts: false, no_depth_twins: false,
     drop_log: false, pso_dump: false, borderless: true, kbm_pc: true, mouse_sens: 2, mouse_invert_y: false,
     frame_cap: "fps60", title_args: "", zip_exe: "", shader_count: 4536,
   };

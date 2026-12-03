@@ -99,6 +99,15 @@ const SECTIONS = [
     ],
   },
   {
+    id: "pruebas", title: "Pruebas de imagen", tag: "Diagnóstico", rows: [
+      {
+        key: "no_depth_twins", type: "toggle", label: "Sin copias de profundidad (twins)",
+        desc: "Prueba para las rayas en la luz de faros y farolas: las texturas de profundidad que el juego también escribe desde cómputo se quedan sin su copia, y esas escrituras se pierden. Si las rayas cambian o desaparecen, vienen de ahí. Apágalo al terminar la prueba.",
+        env: "ZIP_DEPTH_TWINS",
+      },
+    ],
+  },
+  {
     id: "diag", title: "Registro y diagnóstico", rows: [
       { key: "run_log", type: "toggle", label: "Guardar el log de la partida", desc: "En logs\\run.log; se conservan los de las 9 partidas anteriores (run.prev.log, run.prev2.log…).", env: "ZIP_LOG_FILE" },
       {
