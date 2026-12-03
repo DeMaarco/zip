@@ -913,6 +913,19 @@ pub(super) fn trim() {
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line: the submissions refused, by why, in every
+/// build (the diagnostics build also ties each to the wait that followed).
+/// A handful of reasons, all `'static`.
+static WHY: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+fn refused_for(why: &'static str) {
+    let mut whys = WHY.lock().unwrap_or_else(|e| e.into_inner());
+    match whys.iter_mut().find(|(w, _)| *w == why) {
+        Some((_, n)) => *n += 1,
+        None => whys.push((why, 1)),
+    }
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and per-list bitmasks of taken step
 /// indices (eliminates 5k+ `HashSet` inserts and 20k+ probes per frame).
@@ -1009,9 +1022,9 @@ impl Host {
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
                 crate::port_cbv::TRACE_CARD_STEPS[3].fetch_add(1, Ordering::Relaxed);
+                refused_for(why);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
                 None
             }
         }
@@ -1333,6 +1346,11 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    let whys = std::mem::take(&mut *WHY.lock().unwrap_or_else(|e| e.into_inner()));
+    if !whys.is_empty() {
+        let text: Vec<String> = whys.iter().map(|(why, n)| format!("{:.2} {why}", *n as f64 / frames)).collect();
+        tracing::info!("submissions the card's steps refused, per frame, by why: {}", text.join("; "));
+    }
     #[cfg(feature = "diagnostics")]
     {
         let r: Vec<f64> = place::READERS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();

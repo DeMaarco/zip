@@ -1150,6 +1150,32 @@ fn kind_of(at: usize, len: usize, known: &mut Vec<(usize, usize)>) -> usize {
     }
 }
 
+/// How many of the biggest title buffers the census names one by one.
+const BIGGEST: usize = 12;
+
+/// Of `[at, at + len)`: the runs the views make of it that continue one
+/// another in one section (what one placed buffer each could show), and the
+/// sections they come from.
+fn pieces_of(at: usize, len: usize) -> (usize, usize) {
+    let end = at.saturating_add(len);
+    let v = views();
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at);
+    let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+    let (mut pieces, mut sections) = (0usize, Vec::new());
+    let mut last: Option<(usize, usize, u64)> = None;
+    for (&base, &(bytes, section, offset)) in first.into_iter().chain(rest) {
+        let follows = last.is_some_and(|(reach, s, o)| reach == base && s == section && o == offset);
+        if !follows {
+            pieces += 1;
+        }
+        if !sections.contains(&section) {
+            sections.push(section);
+        }
+        last = Some((base + bytes, section, offset + bytes as u64));
+    }
+    (pieces, sections.len())
+}
+
 /// The census lines for `spans` (start, bytes, whether a window outside
 /// buffers).
 fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
@@ -1170,6 +1196,22 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
                 lines.push(format!("census,   {kind}: {n} of {} MB", bytes >> 20));
             }
         }
+    }
+    // The biggest title buffers one by one: which one could be opened, and
+    // how the views break up those that cannot.
+    let mut biggest: Vec<(u64, u64)> = spans.iter().filter(|s| !s.2).map(|s| (s.0, s.1)).collect();
+    biggest.sort_unstable_by_key(|s| std::cmp::Reverse(s.1));
+    biggest.truncate(BIGGEST);
+    for (start, len) in biggest {
+        let kind = kind_of(start as usize, len as usize, &mut known);
+        let pieces = match kind {
+            1..=3 => {
+                let (pieces, sections) = pieces_of(start as usize, len as usize);
+                format!("; {pieces} runs of sections, in {sections} sections")
+            }
+            _ => String::new(),
+        };
+        lines.push(format!("census, a title buffer of {} MB at {start:#x}: {}{pieces}", len >> 20, KINDS[kind]));
     }
     let v = views();
     let (count, bytes) = (v.views.len(), v.views.values().map(|view| view.0 as u64).sum::<u64>());
@@ -1507,6 +1549,11 @@ pub(crate) mod tests {
             assert!(text.contains("census,   private, committed whole (a part can be opened): 1 of"), "{text}");
             assert!(text.contains("census,   view memory, scattered pages: 1 of"), "{text}");
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
+            assert!(
+                text.contains(&format!("census, a title buffer of 0 MB at {view:#x}: view memory, scattered pages; 2 runs of sections, in 1 sections")),
+                "{text}"
+            );
+            assert!(text.contains(&format!("census, a title buffer of 0 MB at {base:#x}: private, committed whole (a part can be opened)\n")), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }

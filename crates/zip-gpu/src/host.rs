@@ -2945,17 +2945,19 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
-/// once (`ZIP_CARD_REHASH_RUNS=1`; off by default), and not in a pass
-/// per range sent up.
+/// once (`ZIP_CARD_REHASH_RUNS`; on by default, `0`: off), and not in a
+/// pass per range sent up.
 ///
 /// These passes are ours, they run on the card before every submission's
 /// lists: a pass takes the time of one piece however few its pieces are.
-/// Run 102 sent up 514 ranges a frame: 514 such passes. The same pieces are hashed either way;
-/// a piece hashed when it need not be, or not hashed when it should, costs
-/// a fetch that finds nothing and loses no shader write.
+/// Run 102 sent up 514 ranges a frame: 514 such passes; on the 7700 XT
+/// (run of 3 December, commit e7f04162) 473 a frame over 981 pieces. The
+/// same pieces are hashed either way; a piece hashed when it need not be,
+/// or not hashed when it should, costs a fetch that finds nothing and loses
+/// no shader write. On by default untimed.
 fn rehash_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ZIP_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ZIP_CARD_REHASH_RUNS").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -3028,6 +3030,8 @@ struct CardPlan {
     /// With [`relay_copy`]: the copies the submission writes on the card,
     /// counted until it is done with ([`fetchguard`]).
     writes: Option<fetchguard::Writes>,
+    /// With [`prefetch`]: the pieces its compare's list brings down ahead.
+    ahead: Option<prefetch::Ahead>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -3694,8 +3698,12 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
 /// flights when the title itself wrote the memory since they were given it
-/// (`ZIP_FILL_TITLE=1`), or only for the second reason below (`=2`); off
-/// by default.
+/// (`ZIP_FILL_TITLE=1`), or only for the second reason below (`=2`, the
+/// default; `0`: off).
+///
+/// On the 7700 XT (run of 3 December, commit e7f04162) one submission a
+/// frame still waited 8-17 ms for landings, every time for a fill of upload
+/// memory, with the card's steps refusing it: `2` by default since.
 ///
 /// Measured (`=2` against off, A/B by 10 s): with the title's threads
 /// submitting (run fills-ab3, standing) mean 88.8 ms a frame against 100.5;
@@ -3723,9 +3731,9 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
     static MODE: OnceLock<u32> = OnceLock::new();
     let mode = *MODE.get_or_init(|| match std::env::var("ZIP_FILL_TITLE").ok().as_deref() {
+        Some("0") => 0,
         Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
+        _ => 2,
     });
     #[cfg(feature = "diagnostics")]
     let mode = crate::ab::pick("ZIP_FILL_TITLE").map_or(mode, |on| if on { 2 } else { 0 });
@@ -4592,6 +4600,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    prefetch::log(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
@@ -4632,6 +4641,7 @@ mod fetchguard;
 pub(crate) mod indirects;
 mod panel;
 mod place;
+mod prefetch;
 pub(crate) mod rec;
 mod send;
 mod upq;
@@ -5550,6 +5560,7 @@ impl Host {
             sends: own.map(send::Own::memory),
             up,
             writes,
+            ahead: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5603,6 +5614,7 @@ impl Host {
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
             let _p2_cmp = crate::phase2_prof::span(crate::phase2_prof::t::CB_COMPARE);
+            plan.ahead = self.prefetch_plan(&plan.ranges);
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -5642,6 +5654,11 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    // The pieces guessed to change, as the lists left them
+                    // (the compare only reads the copies).
+                    if let Some(ahead) = &plan.ahead {
+                        prefetch::record(list, ahead);
+                    }
                     list.Close()?;
                     list.cast()
                 })()
@@ -5680,6 +5697,9 @@ impl Host {
         }
         if let Some(slot) = plan.up {
             upq::give_back(slot);
+        }
+        if let Some(ahead) = plan.ahead {
+            prefetch::give_back(ahead);
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
@@ -5795,6 +5815,9 @@ impl Host {
                         if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
                             continue;
                         }
+                        if r.compared {
+                            prefetch::changed(r.shadow.id(), r.span.first + p);
+                        }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
@@ -5833,7 +5856,15 @@ impl Host {
                 })
                 .collect();
         }
+        // What the compares' lists brought down already is not fetched
+        // ([`prefetch`]): put in now, the rest fetched as before.
+        let down = prefetch::take(plans, &mut pieces, &mut total);
         land::spent(land::stat::GATHER, gathering);
+        if !down.is_empty() {
+            let merging = std::time::Instant::now();
+            COPY_BACK[1].fetch_add(prefetch::merge(&down), Ordering::Relaxed);
+            land::spent(land::stat::CARD, merging);
+        }
         if fetch.is_none() {
             *fetch = self.make_relay_fetch();
         }
@@ -10945,7 +10976,7 @@ impl Meter {
                 if passes + compares > 0.0 {
                     tracing::info!(
                         "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                         ranges were sent up (ZIP_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
+                         ranges were sent up (joined by ZIP_CARD_REHASH_RUNS, 0: one per range; now {}), {compares:.0} compare passes",
                         if rehash_runs() { "on" } else { "off" }
                     );
                 }
