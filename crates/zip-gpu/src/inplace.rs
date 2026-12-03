@@ -1511,4 +1511,53 @@ pub(crate) mod tests {
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
+
+    /// The first hardware adapter of the PC (the card), not the software one.
+    fn card() -> Option<(ID3D12Device, String)> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: plain DXGI queries and device creation.
+        unsafe {
+            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()?;
+            let desc = adapter.GetDesc1().ok()?;
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                return None;
+            }
+            let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            Some((device?, format!("{name}, driver {}", desc.AdapterLuid.LowPart)))
+        }
+    }
+
+    /// The probe on the card itself (what a run with `ZIP_INPLACE_PROBE=1`
+    /// says), without the title; plus the card copying the same bytes out
+    /// of its own memory, where the host copies live today. Run by hand:
+    /// `cargo test -p zip-gpu --release card_probe -- --ignored --nocapture`
+    /// (`ZIP_INPLACE_PROBE_MB`, 256).
+    #[test]
+    #[ignore = "needs the card"]
+    fn card_probe_opens_title_like_memory() {
+        let Some((device, name)) = card() else {
+            eprintln!("no card");
+            return;
+        };
+        eprintln!("in place probe on: {name}");
+        let mb = std::env::var("ZIP_INPLACE_PROBE_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256usize);
+        let probe = probe(&device, &|| None, mb);
+        for line in &probe.lines {
+            eprintln!("in place probe: {line}");
+        }
+        if let Ok(mut rig) = Rig::new(&device) {
+            let bytes = (mb as u64) << 20;
+            let vram = rig.committed(D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON);
+            let speed = vram.as_ref().ok().and_then(|b| rig.copy_ms(b, bytes).ok());
+            eprintln!("in place probe: cost, for comparison: the card copies {mb} MB out of its own memory in {} ms", speed.map_or("?".to_owned(), |ms| format!("{ms:.1}")));
+        }
+        eprintln!(
+            "in place probe: part reads {} writes {}; section reads {} writes {} outlives views {}; reserved section refused {}",
+            probe.part_reads, probe.part_writes, probe.section_reads, probe.section_writes, probe.section_outlives_views, probe.reserved_section_refused
+        );
+    }
 }
