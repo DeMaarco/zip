@@ -351,7 +351,12 @@ fn unspill(
                     Reg::V(r) if park.is_some_and(|p| p.1 == r) => stores[usize::from(r)] = true,
                     Reg::V(r) => {
                         other[usize::from(r)] = Some(parks.len());
-                        other_first[usize::from(r)].get_or_insert((parks.len(), k < n_reads));
+                        // (A lane written keeps the register's other lanes: `v_writelane_b32
+                        // vN, src_scc, K`, SCC put away among the parked scalars, is no
+                        // new life of the register. Three programs of the dump lost half
+                        // of such a store to it.)
+                        let keeps = k < n_reads || name == "v_writelane_b32";
+                        other_first[usize::from(r)].get_or_insert((parks.len(), keeps));
                     }
                     Reg::Scc => {}
                 }
