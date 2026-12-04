@@ -508,10 +508,10 @@ pub(crate) struct State {
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
-    /// The tables the last bind made afresh for a program the light probe
-    /// follows (`crate::lightprobe`): root parameter, bytes into the view
-    /// heap.
-    probe_tables: Vec<(u8, u32)>,
+    /// The tables the last bind made afresh for a program the stand-in for
+    /// the indirect light follows (`crate::ambient`): root parameter, bytes
+    /// into the view heap.
+    ambient_tables: Vec<(u8, u32)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -2307,9 +2307,9 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
-            if stage.shader.probe.is_some() {
-                self.probe_tables.clear();
-                self.probe_tables.extend(made.iter().copied());
+            if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
+                self.ambient_tables.clear();
+                self.ambient_tables.extend(made.iter().copied());
             }
             if let Some(slot) = stage_tables_inline.get_mut(idx) {
                 *slot = Some(made);
@@ -3835,9 +3835,111 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+            && self.ambient(list, p, role)
+        {
+            self.host_pipeline = 0;
+            self.clear_host_roots(Some(1));
+        }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
         }
+    }
+
+    /// The stand-in for the indirect light after a dispatch of `p`
+    /// (`crate::ambient`). Whether it recorded anything.
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECT, Role, Views};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+            Role::Reflect => REFLECT,
+        };
+        let Some((of, image)) = entry(ResourceType::Uav, at) else {
+            once!(?role, "no stand-in for the indirect light: no output UAV");
+            return false;
+        };
+        let depth = if role == Role::Resolve {
+            let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
+                once!("no stand-in for the indirect light: no depth SRV");
+                return false;
+            };
+            if (seen.Width, seen.Height) != (of.Width, of.Height) {
+                once!("no stand-in for the indirect light: depth and output sizes differ");
+                return false;
+            }
+            Some(depth)
+        } else {
+            // Radiance, Air and Reflect use only the output UAV. Binding it in
+            // the unused depth parameter violates the root signature's SRV type.
+            None
+        };
+        if role == Role::Reflect {
+            // (Float RGB: R32G32B32A32, R16G16B16A16, R11G11B10.)
+            let float = matches!(of.Format.0, 2 | 10 | 26);
+            once!(format = of.Format.0, width = of.Width, height = of.Height, float, "missed reflection rays' image");
+            if !float || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                return false;
+            }
+            return crate::ambient::after(list, role, &Views {
+                image,
+                depth,
+                size: [of.Width as u32, of.Height],
+                slices: 1,
+            });
+        }
+        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
+        let format = if role == Role::Resolve { 42 } else { 26 };
+        let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        if of.Format.0 != format || volume != (role == Role::Air) {
+            once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+            return false;
+        }
+        crate::ambient::after(list, role, &Views {
+            image,
+            depth,
+            size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+        })
+    }
+
+    /// The view a shader of the bound pipeline reads through a table, at
+    /// (root parameter, dwords into the table): its texture's or buffer's
+    /// description and its place in the bound view heap. Tables made afresh
+    /// for the draw are found where they were made (`ambient_tables`).
+    fn table_view(
+        &self,
+        t: &crate::pipeline::Translated,
+        compute: bool,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
+        t.used.iter().find(|u| {
+            u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            View::Shader(r, _) if kind == ResourceType::Srv => r,
+            View::Unordered(r, ..) if kind == ResourceType::Uav => r,
+            _ => return None,
+        };
+        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+            Some(m) => m.1,
+            None => self.user_value(compute, slot, RootType::Table, 0),
+        };
+        let host = crate::resource::host_resource(resource as This)?;
+        // SAFETY: a live resource.
+        let desc = unsafe { host.GetDesc() };
+        Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
     }
 
     /// The place in the bound view heap of the view a shader of the bound
@@ -3854,7 +3956,7 @@ impl State {
         t.used.iter().find(|u| {
             u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
         })?;
-        let start = match self.probe_tables.iter().find(|m| m.0 == slot) {
+        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
             Some(m) => m.1,
             None => self.user_value(compute, slot, RootType::Table, 0),
         };
@@ -5427,6 +5529,16 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            // The missed reflection rays' program runs only indirectly (its
+            // count comes from the ray binning), so its stand-in follows here;
+            // the other roles keep to the direct dispatches they were made at.
+            if let Some(role @ crate::ambient::Role::Reflect) = p.stages.first().and_then(|s| s.shader.ambient)
+                && crate::ambient::on()
+                && self.ambient(list, p, role)
+            {
+                self.host_pipeline = 0;
+                self.clear_host_roots(Some(1));
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

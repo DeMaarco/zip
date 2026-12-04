@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// Its part in the stand-in for the indirect light.
+    #[cfg(windows)]
+    pub(crate) ambient: Option<crate::ambient::Role>,
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
@@ -118,6 +121,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 full_hash: *full.as_bytes(),
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
+                #[cfg(windows)]
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -211,6 +216,7 @@ impl Shader {
             full_hash: source.full_hash,
             hash: source.hash.clone(),
             container: source.container.clone(),
+            ambient: source.ambient,
             probe: source.probe,
             translated: cell,
         })

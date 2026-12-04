@@ -81,6 +81,17 @@ const SECTIONS = [
     ],
   },
   {
+    id: "luz", title: "Luz indirecta", rows: [
+      {
+        key: "ambient", type: "toggle", label: "Estimar la luz indirecta",
+        desc: "Sin ray tracing los rayos del juego no encuentran nada: los interiores quedan negros, la imagen sale a bloques donde las sondas no tienen datos y el aire solo lleva la luz del cielo. Esto la estima a partir de lo que se ve en pantalla.",
+        env: "ZIP_AMBIENT",
+      },
+      { key: "ambient_air", type: "range", min: 0, max: (v) => v.choices.ambient_bound_max, label: "Límite de la neblina", desc: "Lo más que dispersa el aire, en múltiplos de la luz de alrededor. 0: lo del juego.", when: (s) => s.ambient, why: "Necesita «Estimar la luz indirecta».", env: "ZIP_AMBIENT_AIR" },
+      { key: "ambient_reflect", type: "range", min: 0, max: (v) => v.choices.ambient_bound_max, label: "Límite de reflejos del cielo", desc: "Lo más que trae un reflejo que no encontró nada, en múltiplos de la luz de alrededor. 0: lo del juego.", when: (s) => s.ambient, why: "Necesita «Estimar la luz indirecta».", env: "ZIP_AMBIENT_REFLECT" },
+    ],
+  },
+  {
     id: "rt", title: "Ray tracing", tag: "Experimental", rows: [
       {
         key: "ray_tracing", type: "toggle", label: "Ray tracing del juego",
@@ -95,15 +106,6 @@ const SECTIONS = [
         key: "compute_parts", type: "toggle", label: "Crear los pipelines de cómputo 0x218",
         desc: "El juego crea así la mayoría de sus pipelines de cómputo; apagado, se queda sin ellos. Todavía no se traducen todos sus programas, así que la imagen puede salir rota o negra. El log dice cuántos se crean y cuáles fallan.",
         env: "ZIP_COMPUTE_PARTS",
-      },
-    ],
-  },
-  {
-    id: "pruebas", title: "Pruebas de imagen", tag: "Diagnóstico", rows: [
-      {
-        key: "no_depth_twins", type: "toggle", label: "Sin copias de profundidad (twins)",
-        desc: "Prueba para las rayas en la luz de faros y farolas: las texturas de profundidad que el juego también escribe desde cómputo se quedan sin su copia, y esas escrituras se pierden. Si las rayas cambian o desaparecen, vienen de ahí. Apágalo al terminar la prueba.",
-        env: "ZIP_DEPTH_TWINS",
       },
     ],
   },
@@ -278,7 +280,7 @@ function buildRow(def) {
       const wrap = el("div", "range");
       const r = el("input");
       r.type = "range";
-      r.min = "0.1";
+      r.min = String(def.min ?? 0.1);
       r.step = "0.05";
       const out = el("output");
       wrap.append(r, out);
@@ -295,7 +297,7 @@ function buildRow(def) {
       });
       r.addEventListener("change", () => change(def.key, Number(r.value)));
       renderControl = (v) => {
-        r.max = String(v.choices.mouse_sens_max);
+        r.max = String(def.max ? def.max(v) : v.choices.mouse_sens_max);
         if (document.activeElement !== r) r.value = v.settings[def.key];
         paint();
       };

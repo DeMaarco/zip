@@ -19,6 +19,8 @@
 mod agility;
 mod tally;
 #[cfg(windows)]
+mod ambient;
+#[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
 mod texlate;

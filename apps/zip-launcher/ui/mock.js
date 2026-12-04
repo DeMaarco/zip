@@ -8,7 +8,7 @@ if (!window.__TAURI__) {
   const settings = {
     game_exe: "D:\\Games\\Title\\Title.exe", console: "series-x", unimplemented: "trap", execute: true,
     output: "2560x1440", fsr_version: "fsr4", fsr_quality: "quality", frame_gen: false, frame_gen_version: "fsr3",
-    run_log: true, send_logs: false, install_id: "", log_level: "info", stats_panel: true, ray_tracing: false, compute_parts: false, no_depth_twins: false,
+    run_log: true, send_logs: false, install_id: "", log_level: "info", stats_panel: true, ambient: false, ambient_air: 0, ambient_reflect: 0, ray_tracing: false, compute_parts: false,
     drop_log: false, inplace_probe: false, pso_dump: false, borderless: true, kbm_pc: true, mouse_sens: 2, mouse_invert_y: false,
     frame_cap: "fps60", title_args: "", zip_exe: "", shader_count: 4536,
   };
@@ -80,6 +80,7 @@ if (!window.__TAURI__) {
         log_level: [choice("warn", "Solo avisos (warn)"), choice("info", "Normal (info)"), choice("debug", "Detallado (debug)")],
         frame_cap: ["game", "fps30", "fps40", "fps60", "uncapped"].map((v) => choice(v, v)),
         mouse_sens_max: 10,
+        ambient_bound_max: 8,
       },
     };
   }

@@ -24,7 +24,7 @@ const MODES: [&str; 5] = ["1280x720", "1664x936", "1920x1080", "2560x1440", "384
 /// The variables the launcher sets; the ones it leaves unset are removed,
 /// so that one left in the environment does not change the run
 /// (`ZIP_FIDELITYFX_DIR` always: `zip` then uses the project's folder).
-const MANAGED_VARS: [&str; 25] = [
+const MANAGED_VARS: [&str; 27] = [
     "ZIP_PIPELINE_BOOK",
     "ZIP_LOG_SHARED",
     "ZIP_OUTPUT",
@@ -38,9 +38,11 @@ const MANAGED_VARS: [&str; 25] = [
     "ZIP_LOG_FILE",
     "ZIP_LOG",
     "ZIP_PANEL",
+    "ZIP_AMBIENT",
+    "ZIP_AMBIENT_AIR",
+    "ZIP_AMBIENT_REFLECT",
     "ZIP_BVH_BUILDER",
     "ZIP_COMPUTE_PARTS",
-    "ZIP_DEPTH_TWINS",
     "ZIP_DROP_LOG",
     "ZIP_DUMP_PSO",
     "ZIP_WC_NO_BACK",
@@ -57,6 +59,9 @@ const MANAGED_VARS: [&str; 25] = [
 const MOUSE_SENS_DEFAULT: f32 = 2.0;
 /// The most the sensitivity goes to in the window.
 const MOUSE_SENS_MAX: f32 = 10.0;
+/// The most the ambient bounds go to in the window (multiples of the light
+/// around; 0: the title's own).
+const AMBIENT_BOUND_MAX: f32 = 8.0;
 /// The render scales FidelityFX is given at any output (`ZIP_FFX_SCALE`):
 /// Quality is its Series S constant (on Series X it multiplies by 1.0),
 /// Balanced is AMD's 1/1.7. Not Performance's 0.5: through this path, at
@@ -419,6 +424,15 @@ pub struct Settings {
     stats_panel: bool,
     /// `ZIP_BVH_BUILDER=1`: the title's ray-tracing structure builder runs
     /// (`zip_gpu::pipeline::builder_runs`), so its rays find something.
+    /// `ZIP_AMBIENT=1`: the stand-in for the indirect light the title traces
+    /// rays for (without the ray-tracing builder they find nothing).
+    ambient: bool,
+    /// `ZIP_AMBIENT_AIR`: the most the air scatters, as a multiple of the
+    /// light around; 0: the title's. Only with `ambient`.
+    ambient_air: f32,
+    /// `ZIP_AMBIENT_REFLECT`: the most a missed reflection ray brings, as a
+    /// multiple of the light around; 0: the title's sky. Only with `ambient`.
+    ambient_reflect: f32,
     /// Experimental: off unless asked for.
     ray_tracing: bool,
     /// `ZIP_COMPUTE_PARTS=1`: the compute pipelines the title makes with
@@ -427,11 +441,6 @@ pub struct Settings {
     /// them. Experimental: about four in ten of their programs do not
     /// translate yet, and the picture may come out broken or black.
     compute_parts: bool,
-    /// `ZIP_DEPTH_TWINS=0`: depth textures the title also writes as
-    /// unordered access get no colour twin (`zip_gpu::resource::twin_texture`),
-    /// so those writes are lost. A test: whether the streaks in the light of
-    /// local lights come from the twins (run on the 7700 XT).
-    no_depth_twins: bool,
     /// `ZIP_DROP_LOG=1`: the frame-rate lines also say why draws and
     /// dispatches were dropped (the ray-tracing builder's, when off, too).
     drop_log: bool,
@@ -480,9 +489,11 @@ impl Default for Settings {
             install_id: String::new(),
             log_level: LogLevel::default(),
             stats_panel: true,
+            ambient: false,
+            ambient_air: 0.0,
+            ambient_reflect: 0.0,
             ray_tracing: false,
             compute_parts: false,
-            no_depth_twins: false,
             drop_log: false,
             inplace_probe: false,
             pso_dump: false,
@@ -1227,14 +1238,20 @@ impl Launcher {
         if s.stats_panel {
             env.push(("ZIP_PANEL", "1".to_owned()));
         }
+        if s.ambient {
+            env.push(("ZIP_AMBIENT", "1".to_owned()));
+            if let Some(air) = bound(s.ambient_air) {
+                env.push(("ZIP_AMBIENT_AIR", air));
+            }
+            if let Some(reflect) = bound(s.ambient_reflect) {
+                env.push(("ZIP_AMBIENT_REFLECT", reflect));
+            }
+        }
         if s.ray_tracing {
             env.push(("ZIP_BVH_BUILDER", "1".to_owned()));
         }
         if s.compute_parts {
             env.push(("ZIP_COMPUTE_PARTS", "1".to_owned()));
-        }
-        if s.no_depth_twins {
-            env.push(("ZIP_DEPTH_TWINS", "0".to_owned()));
         }
         if s.drop_log {
             env.push(("ZIP_DROP_LOG", "1".to_owned()));
@@ -1533,6 +1550,7 @@ pub struct Choices {
     log_level: Vec<Choice>,
     frame_cap: Vec<Choice>,
     mouse_sens_max: f32,
+    ambient_bound_max: f32,
 }
 
 /// The cache's state, as the window shows it.
@@ -1671,6 +1689,7 @@ impl Launcher {
             log_level: choices(&LogLevel::ALL, |v| v.label().into(), |_| None),
             frame_cap: choices(&FrameCap::ALL, |v| v.label().into(), |_| None),
             mouse_sens_max: MOUSE_SENS_MAX,
+            ambient_bound_max: AMBIENT_BOUND_MAX,
         }
     }
 
@@ -2150,12 +2169,23 @@ mod tests {
     }
 
     #[test]
-    fn depth_twins_stay_unless_asked_off() {
-        let mut l = launcher(Settings::default());
-        assert!(!l.run_env().iter().any(|(name, _)| *name == "ZIP_DEPTH_TWINS"));
-        assert!(MANAGED_VARS.contains(&"ZIP_DEPTH_TWINS"));
-        l.settings.no_depth_twins = true;
-        assert!(l.run_env().contains(&("ZIP_DEPTH_TWINS", "0".to_owned())));
+    fn the_ambient_stand_in_sends_its_bounds_only_when_on() {
+        let mut l = launcher(Settings {
+            ambient_air: 1.5,
+            ambient_reflect: 0.0,
+            ..Settings::default()
+        });
+        let has = |l: &Launcher, name: &str| l.run_env().iter().any(|(n, _)| *n == name);
+        assert!(!has(&l, "ZIP_AMBIENT") && !has(&l, "ZIP_AMBIENT_AIR"));
+        l.settings.ambient = true;
+        let env = l.run_env();
+        assert!(env.contains(&("ZIP_AMBIENT", "1".to_owned())));
+        assert!(env.contains(&("ZIP_AMBIENT_AIR", "1.5".to_owned())));
+        // 0: the title's own, not sent.
+        assert!(!has(&l, "ZIP_AMBIENT_REFLECT"));
+        for name in ["ZIP_AMBIENT", "ZIP_AMBIENT_AIR", "ZIP_AMBIENT_REFLECT"] {
+            assert!(MANAGED_VARS.contains(&name));
+        }
     }
 
     #[test]
