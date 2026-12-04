@@ -33,7 +33,6 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use crate::tally::CardTally as _;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -802,7 +801,7 @@ void main() {
             // SAFETY: plain buffer creation and persistent CPU mapping.
             unsafe {
                 self.device
-                    .create_committed(
+                    .CreateCommittedResource(
                         &heap,
                         D3D12_HEAP_FLAG_NONE,
                         &desc,
@@ -842,7 +841,7 @@ void main() {
             // SAFETY: plain device-local buffer creation.
             unsafe {
                 self.device
-                    .create_committed(
+                    .CreateCommittedResource(
                         &heap,
                         D3D12_HEAP_FLAG_NONE,
                         &desc,
@@ -1280,7 +1279,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let (heap, textures) = unsafe {
             let mut heap: Option<ID3D12Heap> = None;
             gpu.device
-                .create_heap(
+                .CreateHeap(
                     &D3D12_HEAP_DESC {
                         SizeInBytes: 64 << 20,
                         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1518,7 +1517,7 @@ void main(uint3 t : SV_DispatchThreadID) {
         let (_heap, small) = unsafe {
             let mut heap: Option<ID3D12Heap> = None;
             gpu.device
-                .create_heap(
+                .CreateHeap(
                     &D3D12_HEAP_DESC {
                         SizeInBytes: 256 << 20,
                         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1694,7 +1693,7 @@ void main(uint3 t : SV_DispatchThreadID) {
         let (_texture, heap) = unsafe {
             let mut made: Option<ID3D12Resource> = None;
             gpu.device
-                .create_committed(
+                .CreateCommittedResource(
                     &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -1981,7 +1980,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                                 Flags: flags,
                             };
                             let began = std::time::Instant::now();
-                            if device.create_heap(&heap, &mut block).is_err() {
+                            if device.CreateHeap(&heap, &mut block).is_err() {
                                 break;
                             }
                             let us = began.elapsed().as_micros() as u64;
