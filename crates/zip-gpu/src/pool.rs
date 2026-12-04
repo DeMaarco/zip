@@ -17,6 +17,7 @@
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
 
+use crate::tally::CardTally as _;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -945,7 +946,7 @@ pub(crate) unsafe fn texture(
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        if let Err(e) = unsafe { device.create_heap(&desc, &mut heap) } {
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
         }

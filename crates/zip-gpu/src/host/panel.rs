@@ -16,6 +16,7 @@
 //! pipeline, no shader, no blending there. Without a font the text is the
 //! 5x7 dots this file carries ([`glyph`]; `ZIP_PANEL_FONT=0` asks for them).
 
+use crate::tally::CardTally as _;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1515,7 +1516,7 @@ impl Buffers {
         // SAFETY: plain creation of a buffer.
         unsafe {
             host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
+                .create_committed(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
         Some(Buffers {

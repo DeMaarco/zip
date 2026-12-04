@@ -7,6 +7,7 @@
 //! the crate's own tests, the timing run (`ZIP_GPU_TIMING`), kept
 //! snapshots, and `ZIP_RELAY=0`.
 
+use crate::tally::CardTally as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -538,7 +539,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         if aside.is_none() {
             let buffer = |kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> windows::core::Result<ID3D12Resource> {
                 let mut made: Option<ID3D12Resource> = None;
-                device.CreateCommittedResource(
+                device.create_committed(
                     &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
                     D3D12_HEAP_FLAG_NONE,
                     &D3D12_RESOURCE_DESC {
@@ -923,6 +924,18 @@ fn sweep() {
             shared_copies_mb = ?crate::shadow::shared_census(),
             "gpu memory heartbeat"
         );
+        // The card's memory of ours by the line that made it, and what the
+        // system counts beyond it (the driver's own, and what is made
+        // another way): the stats panel's "other" (`crate::tally`).
+        if crate::tally::card_on() {
+            let (ours, count, lines) = crate::tally::card_top(16);
+            tracing::info!(
+                ours_mb = ours >> 20,
+                objects = count,
+                beyond_ours_mb = v_used.saturating_sub(ours) >> 20,
+                "card memory of ours by line (ZIP_CARD_TALLY=0: not counted): {lines}"
+            );
+        }
         if crate::tally::on() {
             tracing::info!("shared memory by line: {}", crate::tally::top(12));
             tracing::info!("list scratch since last line, by line: {}", crate::tally::top_used(10));
@@ -7520,7 +7533,7 @@ impl HostList {
                         )
                         .ok()?;
                     device
-                        .CreateCommittedResource(
+                        .create_committed(
                             &readback,
                             D3D12_HEAP_FLAG_NONE,
                             &desc,
@@ -10510,7 +10523,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            self.device.create_committed(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
@@ -10557,7 +10570,7 @@ impl Host {
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
             self.device
-                .CreateCommittedResource(
+                .create_committed(
                     &heap,
                     not_resident_buffer(),
                     &desc,
@@ -12228,7 +12241,7 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
-                .CreateCommittedResource(
+                .create_committed(
                     &heap,
                     not_resident_buffer(),
                     &desc,
@@ -12336,7 +12349,7 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
-                .CreateCommittedResource(
+                .create_committed(
                     &heap,
                     not_resident_buffer(),
                     &desc,
@@ -12394,7 +12407,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            self.device.create_committed(
                 &heap,
                 not_resident_buffer(),
                 &desc,

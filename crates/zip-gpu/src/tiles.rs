@@ -49,6 +49,7 @@
 //! every other texture is made as before. Off unless
 //! `ZIP_LEVELS_ON_DEMAND=1`.
 
+use crate::tally::CardTally as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -958,7 +959,7 @@ void look() {
             // SAFETY: plain buffer creation.
             unsafe {
                 self.device
-                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                    .create_committed(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
                     .unwrap();
             }
             out.unwrap()
@@ -1178,7 +1179,7 @@ void look() {
         // SAFETY: plain texture creation.
         unsafe {
             rig.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &source_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
+                .create_committed(&heap, D3D12_HEAP_FLAG_NONE, &source_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
                 .unwrap();
         }
         let source = made.unwrap();
@@ -1538,7 +1539,7 @@ void look() {
         // SAFETY: plain texture creation on the host device.
         unsafe {
             host.device
-                .CreateCommittedResource(
+                .create_committed(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,

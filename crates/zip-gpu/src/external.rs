@@ -3,6 +3,7 @@
 //! device, a title texture's host copy in the state the library is told,
 //! and the host list itself.
 
+use crate::tally::CardTally as _;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
@@ -132,7 +133,7 @@ fn depth_alone(list: &crate::host::HostList, depth: &ID3D12Resource, state: u32)
         let mut texture: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a texture.
         unsafe {
-            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &one, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+            host.device.create_committed(&heap, D3D12_HEAP_FLAG_NONE, &one, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
         }
         .ok()?;
         let texture = texture?;

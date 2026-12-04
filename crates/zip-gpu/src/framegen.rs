@@ -18,6 +18,7 @@
 //! `Configure.hudless` so subtitles, HUD, and F3 stats are extracted cleanly
 //! without interpolation ghosting.
 
+use crate::tally::CardTally as _;
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -659,7 +660,7 @@ impl Presentation {
                 let mut res: Option<ID3D12Resource> = None;
                 // SAFETY: plain committed RGBA8 texture on DEFAULT heap.
                 let ok = unsafe {
-                    device.CreateCommittedResource(
+                    device.create_committed(
                         &heap,
                         D3D12_HEAP_FLAG_NONE,
                         &tex_desc,
