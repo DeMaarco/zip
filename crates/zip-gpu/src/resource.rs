@@ -1534,18 +1534,32 @@ fn ask_level(this: This, first: u32, may_grow: impl FnOnce(u64) -> bool) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    let grown = grown_bytes(host.bytes, host.base, base_level(&r.desc, first));
     // (Before `reduced` is cleared: the copy stays as it is.)
-    if !may_grow(grown_bytes(host.bytes, host.base, base_level(&r.desc, first))) {
+    if !may_grow(grown) {
         return;
     }
     // A copy made without its largest levels for want of room
-    // ([`reduce_levels`]) gets them back only once the card has room: until
+    // ([`reduce_levels`]) gets them back once the card has room, or while
+    // the whole copy fits a free piece of a block already made (which costs
+    // the card nothing), [`REGAIN_PER_FRAME`] bytes of them a frame: until
     // then it stays blurry rather than going back to waiting (black).
     if r.host.reduced.load(Relaxed) > 0 {
-        if !LAST_ROOM.load(Relaxed) {
+        static SPENT: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+        let frame = crate::frame::current();
+        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 != frame {
+            *spent = (frame, 0);
+        }
+        let room = LAST_ROOM.load(Relaxed);
+        if !regains_levels(room, || crate::pool::fits(grown), spent.1, grown) {
             REDUCED_COUNTS[2].fetch_add(1, Relaxed);
             return;
         }
+        if !room {
+            spent.1 += grown;
+        }
+        drop(spent);
         r.host.reduced.store(0, Relaxed);
         REDUCED_COUNTS[1].fetch_add(1, Relaxed);
     }
@@ -1978,6 +1992,27 @@ pub(crate) fn reduced_room(memory: Option<[u64; 4]>) -> bool {
 #[cfg(any(windows, test))]
 fn under_reduced_ceiling(budget: u64, used: u64, free_in_blocks: u64) -> bool {
     budget == 0 || used.saturating_sub(free_in_blocks) < budget / 100 * REDUCED_CEILING_PERCENT
+}
+
+/// The bytes a frame of copies made without their largest levels that get
+/// them back in free pieces of blocks while the card has no room
+/// ([`regains_levels`]), as many as such copies are made a frame.
+///
+/// On an RX 7700 XT (budget 10.4 GB, Series S, no FSR, 2026-12-04) the card
+/// stood over its budget from the second minute to the end, with 0.2 to 0.8
+/// GB free in the texture blocks: 45,129 copies were made without their
+/// largest levels and 44 got them back, so the ground showed as squares of
+/// blurry and sharp textures side by side.
+#[cfg(any(windows, test))]
+const REGAIN_PER_FRAME: u64 = 48 << 20;
+
+/// Whether a copy made without its largest levels gets them back, as a copy
+/// of `bytes`: with room on the card, yes; without, while `fits` (a free
+/// piece of a block holds it) and the frame's [`REGAIN_PER_FRAME`] are not
+/// spent (`spent` so far).
+#[cfg(any(windows, test))]
+fn regains_levels(room: bool, fits: impl FnOnce() -> bool, spent: u64, bytes: u64) -> bool {
+    room || (spent.saturating_add(bytes) <= REGAIN_PER_FRAME && fits())
 }
 
 /// Whether the card had room for new textures when last asked.
@@ -5206,6 +5241,20 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(under_reduced_ceiling(budget, 9_900 * MIB, 200 * MIB));
         // No budget known: no line.
         assert!(under_reduced_ceiling(0, 11_925 * MIB, 0));
+    }
+
+    #[test]
+    fn reduced_copies_regain_their_levels_in_free_pieces_of_blocks() {
+        const MIB: u64 = 1 << 20;
+        // With room: always, whatever the frame spent.
+        assert!(regains_levels(true, || false, 1 << 40, 64 * MIB));
+        // Without: only in a free piece of a block...
+        assert!(regains_levels(false, || true, 0, 16 * MIB));
+        assert!(!regains_levels(false, || false, 0, 16 * MIB));
+        // ...and within the frame's bytes.
+        assert!(regains_levels(false, || true, 32 * MIB, 16 * MIB));
+        assert!(!regains_levels(false, || true, 40 * MIB, 16 * MIB));
+        assert!(!regains_levels(false, || true, 0, 64 * MIB));
     }
 
     /// An uploaded view must copy its first GPU writer, reuse the copy while
