@@ -1208,6 +1208,12 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
+    // Rows of 32 bytes, all in the part: checked before the count (the
+    // title's bytes) sizes an allocation.
+    let end = count.checked_mul(32).and_then(|rows| rows.checked_add(base));
+    if count > 0 && end.is_none_or(|end| end > part.len()) {
+        return Err(ShaderError::Malformed("signature rows out of bounds"));
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let at = base + 32 * i;

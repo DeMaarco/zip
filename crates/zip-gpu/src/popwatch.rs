@@ -160,7 +160,14 @@ pub(crate) fn take(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, text
     if !on() || WAITING.load(Relaxed) > 8 {
         return None;
     }
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    // One read back of a picture of another size or format is let go: its
+    // footprint and buffer are not this one's.
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).pop().filter(|t| {
+        let f = t.footprint.Footprint;
+        u64::from(f.Width) == d.Width && f.Height == d.Height && f.Format == d.Format
+    });
     let Some(taken) = free else {
         let (buffer, footprint) = crate::capture::read_back(device, list, texture)?;
         return Some(Taken { buffer, footprint });
@@ -323,13 +330,15 @@ fn watch(from: &mpsc::Receiver<Job>) {
         let f = job.taken.footprint.Footprint;
         let (rgba, bgra) = (matches!(f.Format.0, 27..=29), matches!(f.Format.0, 87 | 90 | 91));
         let mut data = std::ptr::null_mut();
-        // SAFETY: the copy has run; the mapping spans the footprint's rows.
+        // SAFETY: the copy has run; the mapping spans the footprint's rows
+        // of four bytes a texel, the last row without its padding.
         let rgb = unsafe {
-            if !(rgba || bgra) || job.taken.buffer.Map(0, None, Some(&mut data)).is_err() {
+            if !(rgba || bgra) || f.Width == 0 || f.Height == 0 || job.taken.buffer.Map(0, None, Some(&mut data)).is_err() {
                 WAITING.fetch_sub(1, Relaxed);
                 continue;
             }
-            let rows = std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * f.Height as usize);
+            let len = f.RowPitch as usize * (f.Height as usize - 1) + f.Width as usize * 4;
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
             let rgb = small(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra);
             job.taken.buffer.Unmap(0, None);
             rgb

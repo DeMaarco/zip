@@ -1,6 +1,6 @@
 //! Small D3D12 helpers the recorder and the replayer share.
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
@@ -22,6 +22,22 @@ pub(super) struct Worker {
 // SAFETY: D3D12 objects are free-threaded; a worker is used by one thread
 // at a time (`&mut self`).
 unsafe impl Send for Worker {}
+
+impl Drop for Worker {
+    /// Its lists are not let go while they run, and its event is closed
+    /// (one is made for every worker, some for one upload batch).
+    fn drop(&mut self) {
+        // SAFETY: our fence and event, used by no one else from here on.
+        unsafe {
+            if self.fence.GetCompletedValue() < self.value
+                && self.fence.SetEventOnCompletion(self.value, self.event).is_ok()
+            {
+                WaitForSingleObject(self.event, INFINITE);
+            }
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
 
 impl Worker {
     pub(super) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Worker> {

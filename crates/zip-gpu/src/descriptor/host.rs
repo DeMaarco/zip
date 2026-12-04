@@ -772,6 +772,16 @@ fn requeue_ahead(heap: usize, index: u32, handle: u64, key: u64) {
     AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).push((heap, index, handle, key));
 }
 
+/// Drops what the statics keep of the heap at `heap` (its address), as it
+/// is released: else they are carried forever, and a later heap at the same
+/// address takes them for its own (reading records of freed slots, a stale
+/// hold keeping a flip back).
+pub(crate) fn forget_heap(heap: usize) {
+    FLIPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.heap != heap);
+    NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(h, _, _)| h != heap);
+    AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(h, _, _, _)| h != heap);
+}
+
 /// Makes the slots whose new texture's upload has run
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
@@ -3897,14 +3907,18 @@ impl HostHeap {
         };
         // SAFETY: slots of our heaps; the ranges lie in the live buffer.
         unsafe {
-            if cbv_size > 0 {
-                let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            // Not bindable as a CBV: a null one, as the other paths make,
+            // not the last owner's view of a buffer `keep_ref` lets go.
+            let cbv = if cbv_size > 0 {
+                D3D12_CONSTANT_BUFFER_VIEW_DESC {
                     BufferLocation: gpu,
                     SizeInBytes: cbv_size,
-                };
-                host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
-                self.put(index);
-            }
+                }
+            } else {
+                D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+            };
+            host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
+            self.put(index);
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
@@ -4139,6 +4153,10 @@ impl HostHeap {
             // one and uploads what it shows. Made null here, the texture
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
+            // Whether the slot showed a texture that could stand for the
+            // new one and does not keep it ([`keeps_shown`]): it shows the
+            // stand-in while it waits, as in `show_later`, not black.
+            let mut lost = false;
             if later
                 && keep_views()
                 && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
@@ -4158,7 +4176,8 @@ impl HostHeap {
                     // "of the same kind" is most often another one.)
                     let eligible = kin.kept(keep_shown());
                     let kept = eligible && keeps_shown(kin);
-                    if eligible && !kept {
+                    lost = eligible && !kept;
+                    if lost {
                         TEX_HEALTH[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     rewritten(kin, kept);
@@ -4218,14 +4237,19 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            let mut neutral = None;
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+                if lost {
+                    neutral = neutral_for(&view, self.at(index));
+                } else {
+                    null_for(&view, self.at(index));
+                }
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(neutral));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -4784,7 +4808,11 @@ fn buffer_srv(
                     host.device
                         .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 }
-                shadow.gpu(shadow.span().0) + first * 4
+                // Where the descriptor begins: `first` counts from the
+                // buffer's first byte, which for a copy in place lies its
+                // bias before `shadow.gpu` of the span's start.
+                // SAFETY: a live buffer.
+                (unsafe { shadow.buffer.GetGPUVirtualAddress() }) + first * 4
             };
             if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4909,7 +4937,11 @@ fn buffer_uav(
                     host.device
                         .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 }
-                shadow.gpu(shadow.span().0) + first * 4
+                // Where the descriptor begins: `first` counts from the
+                // buffer's first byte, which for a copy in place lies its
+                // bias before `shadow.gpu` of the span's start.
+                // SAFETY: a live buffer.
+                (unsafe { shadow.buffer.GetGPUVirtualAddress() }) + first * 4
             };
             if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

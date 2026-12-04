@@ -823,9 +823,9 @@ fn schedule_sweep_async() {
                 };
                 // SAFETY: sets only this background worker's priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                let Some((lock, cv)) = WAKE.get() else {
-                    return;
-                };
+                // Made inside `WAKE`'s own initialiser: `get` could still be
+                // empty here, and the thread would end for good.
+                let (lock, cv) = WAKE.wait();
                 loop {
                     let mut due = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*due {
@@ -984,46 +984,79 @@ pub(crate) fn retire<T: 'static>(object: T) {
     retired().push_back((started, Retired::Any(Box::new(object))));
 }
 
+/// A thread's resources retired and not yet in [`RETIRED`], with when the
+/// oldest of them came ([`coarse_ms`]).
+struct RetireBatch {
+    held: Vec<ID3D12Resource>,
+    since: u64,
+}
+
+impl Drop for RetireBatch {
+    // A thread that ends hands its batch on: dropped here, they would go
+    // while submissions may still use them. (Only atomics and `retired`,
+    // which does without its locals, are touched.)
+    fn drop(&mut self) {
+        send_retired(&mut self.held);
+    }
+}
+
 thread_local! {
-    static RETIRE_TLS: std::cell::RefCell<Vec<ID3D12Resource>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RETIRE_TLS: std::cell::RefCell<RetireBatch> =
+        const { std::cell::RefCell::new(RetireBatch { held: Vec::new(), since: 0 }) };
 }
 
 const RETIRE_TLS_BATCH: usize = 64;
+/// A batch older than this goes on with the next retirement, so a thread
+/// that retires little does not hold its few for long.
+const RETIRE_TLS_MS: u64 = 100;
+
+/// Puts `buf` in the shared `RETIRED` shard in a single lock acquisition.
+fn send_retired(buf: &mut Vec<ID3D12Resource>) {
+    if buf.is_empty() {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    let n = buf.len() as u64;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+        buf.clear();
+        return;
+    }
+    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+    let mut r = retired();
+    r.reserve(buf.len());
+    for obj in buf.drain(..) {
+        r.push_back((started, Retired::Resource(obj)));
+    }
+}
 
 /// Flushes any per-thread batched retired resources into the shared `RETIRED`
 /// shard in a single lock acquisition.
 pub(crate) fn flush_retired_tls() {
-    RETIRE_TLS.with(|tls| {
-        let mut buf = tls.borrow_mut();
-        if buf.is_empty() {
-            return;
-        }
-        let queued = crate::queue::queued();
-        let started = STARTED.load(Ordering::Acquire) + queued;
-        let n = buf.len() as u64;
-        if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-            RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
-            buf.clear();
-            return;
-        }
-        RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
-        let mut r = retired();
-        r.reserve(buf.len());
-        for obj in buf.drain(..) {
-            r.push_back((started, Retired::Resource(obj)));
-        }
-    });
+    // (Gone in a thread that ends: its batch went on with it.)
+    let _ = RETIRE_TLS.try_with(|tls| send_retired(&mut tls.borrow_mut().held));
 }
 
 /// [`retire`] for a resource, batched per thread to avoid taking the `RETIRED`
 /// shard lock and querying submission state on every dynamic descriptor slot.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let flush = RETIRE_TLS.with(|tls| {
-        let mut buf = tls.borrow_mut();
-        buf.push(object);
-        buf.len() >= RETIRE_TLS_BATCH
+    let mut object = Some(object);
+    let flush = RETIRE_TLS.try_with(|tls| {
+        let mut batch = tls.borrow_mut();
+        let now = coarse_ms();
+        if batch.held.is_empty() {
+            batch.since = now;
+        }
+        batch.held.extend(object.take());
+        batch.held.len() >= RETIRE_TLS_BATCH || now.saturating_sub(batch.since) >= RETIRE_TLS_MS
     });
-    if flush || emergency_pressure() {
+    // A thread that ends (another local's drop) has no batch: straight on.
+    if let Some(object) = object {
+        send_retired(&mut vec![object]);
+        return;
+    }
+    if flush.unwrap_or(true) || emergency_pressure() {
         flush_retired_tls();
     }
 }
@@ -1102,9 +1135,8 @@ fn bury(finished: u64) {
                 };
                 // SAFETY: sets only this background worker's priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                let Some((lock, cv)) = WAKE.get() else {
-                    return;
-                };
+                // As `zip-sweep`'s: `get` could still be empty here.
+                let (lock, cv) = WAKE.wait();
                 let mut done_up_to = 0u64;
                 loop {
                     let target = {
@@ -4362,6 +4394,17 @@ struct RelayFetch {
     had: crate::land::Had,
 }
 
+thread_local! {
+    /// This is the thread that lands flights ([`relay_worker`]): it must
+    /// never wait for landings, nor for one who does.
+    static ON_RELAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this is the thread that lands flights ([`relay_worker`]).
+fn on_relay() -> bool {
+    ON_RELAY.try_with(|r| r.get()).unwrap_or(false)
+}
+
 /// The thread that lands flights ([`relay`]): as soon as the card has run
 /// the first flights of the line it takes them, with what follows them,
 /// and does what they left to do ([`Host::relay_land`]); else it waits for
@@ -4370,6 +4413,7 @@ struct RelayFetch {
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("zip-relay");
+    ON_RELAY.set(true);
     let Some(host) = host() else {
         return;
     };
@@ -5087,7 +5131,19 @@ impl Host {
                 IN_EMERGENCY.store(false, Ordering::Release);
             }
         }
-        let mut last = EMERGENCY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The relay neither settles (that waits for itself) nor waits for the
+        // lock (its holder may be settling, waiting for the relay): it does
+        // what needs no waiting, or nothing when another reclaims.
+        let relay = on_relay();
+        let mut last = if relay {
+            match EMERGENCY_LOCK.try_lock() {
+                Ok(last) => last,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+        } else {
+            EMERGENCY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        };
         let now = now_ms();
         let cooldown = if force_settle { 100 } else { 250 };
         if now.saturating_sub(*last) < cooldown {
@@ -5107,7 +5163,7 @@ impl Host {
         send::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
-        if force_settle && let Ok(mut sub) = self.submitted.try_lock() {
+        if force_settle && !relay && let Ok(mut sub) = self.submitted.try_lock() {
             self.settle(&mut sub, WHY_SYNC);
         }
         if force_settle && STARTED.load(Ordering::Acquire) == FINISHED.load(Ordering::Acquire) {
@@ -10693,7 +10749,11 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    /// Presents with tearing: off once a present refused it.
     tearing: bool,
+    /// The swap chain was made with ALLOW_TEARING, which `ResizeBuffers`
+    /// must be given again whatever the presents do.
+    made_tearing: bool,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -11664,7 +11724,7 @@ impl Host {
             }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            let flags = if p.tearing {
+            let flags = if p.made_tearing {
                 DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
             } else {
                 DXGI_SWAP_CHAIN_FLAG(0)
@@ -12032,6 +12092,7 @@ impl Host {
                 height,
                 format,
                 tearing,
+                made_tearing: tearing,
                 copy,
                 ahead: Vec::new(),
                 framegen_next: 0,

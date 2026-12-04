@@ -847,7 +847,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
-    ahead::listed(&copy);
+    if !ahead::listed(&copy) {
+        return;
+    }
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };

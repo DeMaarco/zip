@@ -630,8 +630,11 @@ impl Recorder {
                 lock(&self.states).remove(id);
                 lock(&self.names).remove(&id);
             }
-            Gone::List { ptr } => {
-                write(&self.lists).remove(&ptr);
+            Gone::List { ref ptrs } => {
+                let mut lists = write(&self.lists);
+                for ptr in ptrs {
+                    lists.remove(ptr);
+                }
             }
             Gone::Heap { id, ptr } => {
                 self.ids.remove(ptr, id);
@@ -762,7 +765,10 @@ impl pso::Keep for Keeper<'_> {
 /// Which object died.
 enum Gone {
     Resource { id: u32, ptr: usize, va: u64 },
-    List { ptr: usize },
+    /// Every interface pointer of the list: one notice for all of them, as
+    /// the object keeps one per key (a second would replace the first and
+    /// let it go, ending the pointers it was for).
+    List { ptrs: Vec<usize> },
     Heap { id: u32, ptr: usize },
 }
 
@@ -1308,11 +1314,12 @@ unsafe extern "system" fn create_list(
             });
             let mut all = vec![p];
             if !same {
-                all.extend(
-                    iids.iter()
-                        .filter_map(|iid| query(p, iid))
-                        .map(|q| q.as_raw()),
-                );
+                for q in iids.iter().filter_map(|iid| query(p, iid)) {
+                    // (`ID3D12CommandList` may answer with `p` itself.)
+                    if !all.contains(&q.as_raw()) {
+                        all.push(q.as_raw());
+                    }
+                }
             }
             {
                 let mut inner = lock(&state.inner);
@@ -1320,15 +1327,18 @@ unsafe extern "system" fn create_list(
                     r.armed.load(Ordering::SeqCst) && kind == D3D12_COMMAND_LIST_TYPE_DIRECT;
                 begin(&mut inner, r, pso);
             }
-            for q in all {
+            for &q in &all {
                 // The state's address is kept for good, as the table is.
                 hook::install(q, Arc::into_raw(state.clone()).cast(), list_table);
                 write(&r.lists).insert(q as usize, state.clone());
-                r.tell_gone(
-                    &*borrow::<ID3D12CommandList>(q),
-                    Gone::List { ptr: q as usize },
-                );
             }
+            // One notice on the object for all its pointers.
+            r.tell_gone(
+                &*borrow::<ID3D12CommandList>(p),
+                Gone::List {
+                    ptrs: all.iter().map(|&q| q as usize).collect(),
+                },
+            );
         }
         hr
     }

@@ -179,7 +179,13 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         std::thread::sleep(every.saturating_sub(round.elapsed()));
     }
     choose(&mut threads, &mut chosen);
-    if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
+    let written = write(&file, &threads, &counts, &phases, rounds);
+    // Here, not in `write`: a file that cannot be made must not leak them.
+    for t in threads.values().filter(|t| !t.handle.is_null()) {
+        // SAFETY: opened by `choose`, and no longer used.
+        unsafe { CloseHandle(t.handle) };
+    }
+    if let Err(e) = written {
         eprintln!("Zip: the profile was not written: {e}");
     } else {
         eprintln!("Zip: the profile is in {file}");
@@ -231,10 +237,6 @@ fn write(
     let mut names: HashMap<u64, String> = HashMap::new();
     for (id, t) in threads {
         writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, t.name)?;
-        if !t.handle.is_null() {
-            // SAFETY: opened by `choose`.
-            unsafe { CloseHandle(t.handle) };
-        }
     }
     for ((id, phase, frames), n) in counts {
         write!(out, "stack {id} {phase} {n} ")?;

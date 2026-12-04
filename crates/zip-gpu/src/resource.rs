@@ -2091,7 +2091,7 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    let most = crate::residency::kept_once_known(&MOST, || {
         crate::residency::env_override_u64("ZIP_CARD_ROOM_FOR_TARGETS_MB")
             .unwrap_or_else(|| crate::residency::vram_policy().targets_room_mb)
             .min(8192)
@@ -2130,7 +2130,7 @@ pub(crate) fn room_lately() -> bool {
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
+    crate::residency::kept_once_known(&PERCENT, || {
         crate::residency::env_override_u64("ZIP_TEXTURE_ROOM_PERCENT")
             .map_or_else(|| crate::residency::vram_policy().texture_room_percent, |percent| percent.clamp(50, 97))
     })

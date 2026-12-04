@@ -1091,11 +1091,15 @@ pub(crate) fn ready(
             });
             m.bring_up(list);
         }
-        if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
+        // Dword addresses below 1 << 37 (35 bits) whole: kept to 31 bits,
+        // views 8 GiB apart were one key. Each its own span of 4 << 33,
+        // past `SIZES` (9 << 33) and the spans of 3 and 6 << 33.
+        const VIEW: u64 = (1 << 35) - 1;
+        if builds && written.contains(&at) && list.first_use(usize::MAX - (10 << 33) - (at >> 2 & VIEW) as usize) {
             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
                 && len <= BACK
                 && use_ == (Use::Builds { back: true })
-                && list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
+                && list.first_use(usize::MAX - (14 << 33) - (start >> 2 & VIEW) as usize)
             {
                 m.small(list, start, len);
             }

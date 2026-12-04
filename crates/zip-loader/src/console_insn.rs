@@ -76,6 +76,19 @@ fn patches_clzero() -> bool {
     *ON.get_or_init(|| std::env::var_os("ZIP_PATCH_CLZERO").is_none_or(|v| v != "0"))
 }
 
+/// Whether `code`, where a thread just took an illegal-instruction fault, is
+/// one of the replacements patched in by another thread after that fault and
+/// before this one read the bytes: a wait's `nop` or `pause` ([`wait_patch`]),
+/// the `jmp` to a `clzero` stub, `clwb`'s `nop`s. All of them are valid, so
+/// the thread runs them again instead of passing the fault on.
+fn patched_since(code: &[u8]) -> bool {
+    [ConsoleOnly::Monitorx, ConsoleOnly::Mwaitx]
+        .into_iter()
+        .filter_map(wait_patch)
+        .any(|patch| code.starts_with(&patch))
+        || matches!(code.first(), Some(0xe9 | 0x90))
+}
+
 /// `jmp rel32` at `at` to `to`, if it reaches.
 pub(crate) fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
     let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
@@ -218,6 +231,39 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         VirtualProtect(word.cast(), 16, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
         done
+    }
+}
+
+/// [`patch`] of the instruction `code` at `at` by as many `nop`s: whether it did (not for a
+/// length no instruction here has).
+///
+/// # Safety
+/// As [`patch`], with `nop`s doing for it what `code` does.
+unsafe fn patch_nops(at: usize, code: &[u8]) -> bool {
+    unsafe fn nops<const N: usize>(at: usize, code: &[u8]) -> bool {
+        let Ok(was) = <[u8; N]>::try_from(code) else {
+            return false;
+        };
+        // SAFETY: the caller's.
+        unsafe { patch(at, was, [0x90; N]) }
+    }
+    // SAFETY: the caller's.
+    unsafe {
+        match code.len() {
+            4 => nops::<4>(at, code),
+            5 => nops::<5>(at, code),
+            6 => nops::<6>(at, code),
+            7 => nops::<7>(at, code),
+            8 => nops::<8>(at, code),
+            9 => nops::<9>(at, code),
+            10 => nops::<10>(at, code),
+            11 => nops::<11>(at, code),
+            12 => nops::<12>(at, code),
+            13 => nops::<13>(at, code),
+            14 => nops::<14>(at, code),
+            15 => nops::<15>(at, code),
+            _ => false,
+        }
     }
 }
 
@@ -378,7 +424,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        return if patched_since(code) { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -395,15 +443,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // nothing to write back on the PC: patched to NOPs, no exception next time
-            use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-            let mut old = 0u32;
-            let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the instruction's own bytes, made writable for the patch and restored.
-            unsafe {
-                if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-                    std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
+            // nothing to write back on the PC: patched to NOPs, no exception next time; in one
+            // store where it can be, since another thread may be about to run those bytes
+            // SAFETY: the title's code, where the instruction just faulted; NOPs do here what
+            // it does.
+            if !unsafe { patch_nops(rip, &code[..len]) } {
+                use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+                let mut old = 0u32;
+                let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: the instruction's own bytes, made writable for the patch and restored.
+                unsafe {
+                    if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                        std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
+                        VirtualProtect(rip as *const _, len, old, &mut old);
+                    }
                 }
             }
         }
@@ -546,6 +599,19 @@ mod tests {
         assert_eq!(new.to_le_bytes(), [1, 2, 3, 4, 5, 6, 7, 0xf3, 0x90, 0x90, 11, 12, 13, 14, 15, 16]);
         assert!(with_patch(word, 0x100d, &[0; 3]).is_some());
         assert!(with_patch(word, 0x100e, &[0; 3]).is_none(), "crosses into the next sixteen");
+    }
+
+    /// A thread that faulted on a console instruction another thread then
+    /// replaced runs the replacement again; a real illegal one is passed on.
+    #[test]
+    fn a_fault_on_bytes_patched_since_runs_them_again() {
+        assert!(patched_since(&[0x0f, 0x1f, 0x00, 0xc3]), "monitorx's nop");
+        assert!(patched_since(&[0xf3, 0x90, 0x90]), "mwaitx's pause");
+        assert!(patched_since(&[0xe9, 0x10, 0x20, 0x30, 0x00]), "the clzero loop's jump");
+        assert!(patched_since(&[0x90, 0x90, 0x90, 0x90]), "clwb's nops");
+        assert!(!patched_since(&[0x0f, 0x0b]), "ud2");
+        assert!(!patched_since(&[0x0f, 0x01, 0xfa]), "monitorx itself");
+        assert!(!patched_since(&[]));
     }
 
     /// `monitorx; mwaitx; ret` in a page of its own: each is replaced at its first fault,

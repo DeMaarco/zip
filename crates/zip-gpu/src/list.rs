@@ -543,6 +543,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
     let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    let twice = || {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("a list named twice by a submission that waits for memory values runs once"));
+    };
     for &this in lists {
         if this.is_null() {
             continue;
@@ -550,12 +554,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
                 Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
-                _ => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!("a list named twice by a submission that waits for memory values runs once")
-                    });
-                }
+                _ => twice(),
             }
             continue;
         }
@@ -563,6 +562,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.take() else {
+            // Taken already: named before the submission's first list that
+            // waits too, and sent with those ([`detach`]). It runs there,
+            // once, as a second naming that cannot join its entry does.
+            twice();
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);

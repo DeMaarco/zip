@@ -3484,9 +3484,12 @@ impl State {
                         // goes on, within a count that bounds one pass.
                         host.texture_slot_held(index, write, frame + most);
                         if refused > 1024 {
+                            // Slots behind this one were not looked at.
+                            served = false;
                             break;
                         }
                     } else if refused > 256 {
+                        served = false;
                         break;
                     }
                     continue;
@@ -3618,9 +3621,12 @@ impl State {
                 if full_card_pass() {
                     host.texture_slot_held(index, write, frame + most);
                     if refused > 1024 {
+                        // As above: the slots behind it wait their turn.
+                        served = false;
                         break;
                     }
                 } else if refused > 256 {
+                    served = false;
                     break;
                 }
                 continue;
@@ -4529,7 +4535,15 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
+            // Slots past the table's entries a root constant may pick before
+            // the table is no longer made for the draw: a draw takes at most
+            // this many of the `DYNAMIC` slots a frame shares (some 16,000
+            // tables a frame) for a pick, not a span up to whatever the
+            // constant holds.
+            const FAR: u32 = crate::descriptor::host::DYNAMIC / 64;
+            let declared = group.max_dword / 8 + 1;
             let mut selected: Few<u32, 16> = Few::default();
+            let mut far = None;
             for index in &group.indexed {
                 let constant = self.user_value(
                     compute,
@@ -4539,9 +4553,32 @@ impl State {
                 );
                 // The shader adds i32 byte offsets and shifts by 5.
                 let slot_idx = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                // A slot past the title's heap is not read by this draw (on
+                // the console that read would fault as well): the constant
+                // is one the shader does not use here, such as ~0.
+                let in_heap = table
+                    .checked_add(u64::from(slot_idx) * 32)
+                    .and_then(|handle| heap.index(handle))
+                    .is_some();
+                if !in_heap {
+                    continue;
+                }
+                if slot_idx >= declared.max(FAR) {
+                    far = Some(slot_idx);
+                    continue;
+                }
                 if !selected.contains(&slot_idx) {
                     selected.push(slot_idx);
                 }
+            }
+            if let Some(slot_idx) = far {
+                // In the heap but far past the table: made afresh, its span
+                // would take the slots of hundreds of tables, and not made,
+                // the shader would read past the slots made for the draw.
+                // `bind` drops it, as with no room below.
+                once!(slot, slot_idx, "descriptor table picked far past its entries: draw dropped");
+                made.push((slot, u32::MAX));
+                continue;
             }
             if selected.len() > 1 {
                 selected.sort_unstable();
@@ -4552,6 +4589,10 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                // As with no room below: its entries were left out of the
+                // direct pass, so the title's own offsets would read slots
+                // never made for this draw; `bind` drops it.
+                made.push((slot, u32::MAX));
                 continue;
             }
             // The table and what its entries hold (record words). Cache up to
@@ -5112,7 +5153,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || (u64::from(first) + u64::from(count)) * stride > u64::from(v.size)
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangle vertices outside their buffer");

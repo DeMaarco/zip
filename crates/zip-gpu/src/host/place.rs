@@ -310,7 +310,16 @@ impl HostList {
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
-                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    unsafe {
+                        self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64);
+                        // Back to common as above: the shaders that write it
+                        // later in the list could not promote it again.
+                        self.list.ResourceBarrier(&[transition(
+                            &from.buffer,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    }
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
@@ -360,7 +369,12 @@ impl HostList {
         unsafe {
             wait_for_all(host, &self.list);
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
-            self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            // The host copy was promoted to a copy's source: back to common,
+            // as `place_copy` leaves it.
+            self.list.ResourceBarrier(&[
+                transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+            ]);
             wait_for_all(host, &self.list);
         }
         Some(between)

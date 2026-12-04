@@ -623,7 +623,7 @@ impl<'a> Tracer<'a> {
     fn param_of(&self, reg: Reg) -> Option<(usize, u32)> {
         let Reg::S(code) = reg else { return None };
         self.layout.iter().enumerate().find_map(|(i, p)| {
-            let first = self.stage.user_sgpr(p.user_data);
+            let first = self.stage.user_sgpr(p.user_data)?;
             let dword = u32::from(code).checked_sub(first.into())?;
             (dword < p.sgprs).then_some((i, dword))
         })
@@ -1019,7 +1019,12 @@ impl<'a> Tracer<'a> {
         let high = match self.layout[param].root {
             RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => None,
             RootType::Descriptor => {
-                let high = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + 1);
+                let high = self
+                    .stage
+                    .user_sgpr(self.layout[param].user_data)
+                    .and_then(|s| s.checked_add(1))
+                    .ok_or("a root descriptor past the last SGPR")?;
+                let high = Reg::S(high);
                 let input = self.p.inputs.iter().find(|i| i.0 == high);
                 Some(input.ok_or("a root descriptor without its high half")?.1)
             }

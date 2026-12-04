@@ -232,21 +232,29 @@ pub(crate) fn send(job: &Arc<Job>) {
 }
 
 /// A list is about to record an upload into `copy`: one on its way here runs
-/// first, and no other is taken after it.
-pub(crate) fn listed(copy: &HostTexture) {
+/// first, and no other is taken after it. `false`: the one on its way had
+/// not run after a second, and the list records no upload of `copy`.
+pub(crate) fn listed(copy: &HostTexture) -> bool {
     if copy.ahead.compare_exchange(NONE, LISTED, AcqRel, Acquire) != Err(PENDING) {
-        return;
+        return true;
     }
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) {
+        // Not recorded: the worker's copy into the same texture may still
+        // run on the copy queue, with no fence before this list's on the
+        // direct one. Left to it: done, the staging buffer is `uploaded`
+        // and a later list's `finish_refresh` records nothing; failed, the
+        // texture is LISTED and a later list uploads it. (Not waited for
+        // on: the worker's refresh may want what this thread holds.)
         if started.elapsed().as_millis() >= 1000 {
-            tracing::warn!(serial = copy.serial, "timed out waiting for upload ahead");
-            break;
+            tracing::warn!(serial = copy.serial, "timed out waiting for upload ahead; left to it");
+            return false;
         }
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+    true
 }
 
 /// The copy queue and its threads, made on first use.

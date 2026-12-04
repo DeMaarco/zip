@@ -507,6 +507,9 @@ pub(crate) struct Presentation {
     proxy: Context,
     generator: Option<Box<Generator>>,
     key: Option<([u32; 2], [u32; 2], u32)>,
+    /// Generating failed with the generator of this key: off until the key
+    /// changes (a new generator), not armed again every frame.
+    failed: Option<([u32; 2], [u32; 2], u32)>,
     armed: bool,
     next_id: u64,
     continuous: u64,
@@ -595,6 +598,7 @@ impl Presentation {
                 proxy,
                 generator: None,
                 key: None,
+                failed: None,
                 armed: false,
                 next_id: 0,
                 continuous: 0,
@@ -795,6 +799,10 @@ impl Presentation {
         if self.key != Some(key) {
             self.renew(chain, device, key);
         }
+        if self.failed == Some(key) {
+            self.disable(chain);
+            return false;
+        }
         let Some(g) = &self.generator else { return false };
         let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
         let mut hudless_active = false;
@@ -920,9 +928,12 @@ impl Presentation {
     /// the first steady stretch is logged with the presents it made.
     pub(crate) fn presented(&mut self, chain: &IDXGISwapChain3, frame: u64) {
         let Some(g) = &self.generator else { return };
-        let error = g.error.load(Ordering::Relaxed);
+        // Taken once: left set, every later present would read it again and
+        // switch off a generator `prepare` had just armed again.
+        let error = g.error.swap(OK, Ordering::Relaxed);
         if error != OK {
-            tracing::warn!(error, "FidelityFX frame generation: generating failed; off");
+            tracing::warn!(error, "FidelityFX frame generation: generating failed; off until the sizes change");
+            self.failed = self.key;
             self.disable(chain);
         } else {
             let generated = g.generated.load(Ordering::Relaxed);

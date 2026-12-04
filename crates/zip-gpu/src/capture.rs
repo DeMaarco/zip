@@ -334,12 +334,13 @@ pub(crate) fn save_read_back(
     };
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // mapping spans the footprint's rows of four bytes a texel, the last row
+    // without its padding.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if f.Width == 0 || f.Height == 0 || buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        let len = f.RowPitch as usize * (f.Height as usize - 1) + f.Width as usize * 4;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
@@ -435,13 +436,17 @@ fn dump_one(
     let Some((buffer, footprint)) = read else { return };
     let f = footprint.Footprint;
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished; the mapping spans the footprint's rows.
+    // SAFETY: the copy finished; the mapping spans the buffer, which holds
+    // the footprint's rows, the last without its padding.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        // The buffer's bytes ([`read_back_of`] makes it as long as the
+        // copy needs): the rows' bytes a texel differ by format.
+        let len = (pitch * f.Height as usize).min(buffer.GetDesc().Width as usize);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {

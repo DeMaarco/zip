@@ -150,6 +150,9 @@ fn build() -> [u8; BUILD_LEN] {
             "ZIP_BVH_BOUNDS",
             "ZIP_EARLY_DEPTH",
             "ZIP_CUBE_ARRAYS",
+            // Rewrites the water light's tile appends before translation
+            // (`zip_shader::emit::water_tile_slots`).
+            "ZIP_WATER_TILE_SLOTS",
         ] {
 
             bytes.extend_from_slice(name.as_bytes());

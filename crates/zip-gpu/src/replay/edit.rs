@@ -341,6 +341,10 @@ pub struct Batched {
     pub scratch: u64,
 }
 
+/// Jobs a batch's table has room for: a batch that has them all is closed,
+/// and the next clamp opens another.
+const TABLE_JOBS: u32 = 2048;
+
 /// A clamp batch being filled by [`batch_clamps`].
 struct Batch {
     /// Where its table is in the jobs, and its root views in the list.
@@ -438,8 +442,12 @@ pub fn batch_clamps(
                     (source, offset + u64::from(constants[3]), constants[0]),
                 );
                 // What it was clamped for follows: a batch is open by then.
-                let full =
-                    |o: &Batch| !o.sources.contains(&source) && o.sources.len() == SOURCES;
+                // (Or its table of jobs: the live pass starts another at
+                // `JOBS`, and this table has room for `TABLE_JOBS`.)
+                let full = |o: &Batch| {
+                    !o.sources.contains(&source) && o.sources.len() == SOURCES
+                        || o.n >= TABLE_JOBS
+                };
                 if dirty && (constants[0] != DISPATCH || careful) || open.as_ref().is_some_and(full)
                 {
                     open = None;
@@ -449,7 +457,7 @@ pub fn batch_clamps(
                 }
                 done.batches += 1;
                 let table = jobs.len();
-                jobs.resize(table + 16 + 16 * 2048, 0);
+                jobs.resize(table + 16 + 16 * TABLE_JOBS as usize, 0);
                 out.push(Cmd::Barriers {
                     all: vec![
                         Barrier::Uav {
@@ -522,6 +530,12 @@ pub fn batch_clamps(
                     // Not clamped by any batch: left out, which shows.
                     continue;
                 };
+                // A new job past the table's room (more than one after a
+                // clamp, which closes a full batch): left out as above, not
+                // written past the table.
+                if o.n >= TABLE_JOBS && !o.known.contains_key(&(source, offset + at, kind)) {
+                    continue;
+                }
                 let slot = match o.sources.iter().position(|&s| s == source) {
                     Some(i) => i,
                     None => {

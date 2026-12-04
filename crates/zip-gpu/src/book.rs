@@ -209,12 +209,11 @@ fn watch(object: &ID3D12Object, id: u64) {
     let raw = object.as_raw() as usize;
     let notice = Box::into_raw(Box::new(Notice { methods: &NOTICE.0, references: AtomicU32::new(1), id, object: raw }));
     // SAFETY: a COM object of ours with one reference, which this drops; the
-    // object takes its own.
+    // object takes its own. Refused, that drop is the last reference: the
+    // entry goes then, not alive forever with nothing to tell it went.
     unsafe {
         let notice = IUnknown::from_raw(notice.cast());
-        if object.SetPrivateDataInterface(&KEY, &notice).is_err() {
-            std::mem::forget(notice);
-        }
+        let _ = object.SetPrivateDataInterface(&KEY, &notice);
     }
 }
 

@@ -39,6 +39,12 @@ pub(super) use cube::with_view_kinds;
 
 type Why = &'static str;
 
+/// Register `base + k`: a run past the last register is malformed code, not
+/// a wrap to the first one.
+fn reg_plus(base: u8, k: u8) -> Result<u8, Why> {
+    base.checked_add(k).ok_or("a register run past the last register")
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -2635,7 +2641,7 @@ impl<'a> Lower<'a> {
                         .bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left)
                 }
             };
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg_plus(reg, k as u8)?), x, guard);
         }
         Ok(())
     }
@@ -4145,7 +4151,7 @@ impl<'a> Lower<'a> {
             return Err("a global address not in VGPRs");
         };
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
+            let v = inst.read(Reg::V(reg_plus(areg, k)?)).ok_or("a global address")?;
             l.i32_of(v)
         };
         let (lo, hi) = match *saddr {
@@ -4154,7 +4160,7 @@ impl<'a> Lower<'a> {
             // from it (`global_load_dword v3, v3, s[26:27]`).
             Some(Operand::Scalar { code, .. }) => {
                 let half = |l: &mut Self, k: u8| -> Result<V, Why> {
-                    let v = inst.read(Reg::S(code + k)).ok_or("a global address")?;
+                    let v = inst.read(Reg::S(reg_plus(code, k)?)).ok_or("a global address")?;
                     l.i32_of(v)
                 };
                 let (base_lo, base_hi) = (half(self, 0)?, half(self, 1)?);
@@ -4199,7 +4205,7 @@ impl<'a> Lower<'a> {
             for k in 0..n {
                 let x = self.s.m.extract(c, r, u32::from(k));
                 let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+                self.write(inst, Reg::V(reg_plus(reg, k)?), x, guard);
             }
             return Ok(());
         }
@@ -6110,7 +6116,7 @@ impl<'a> Lower<'a> {
         };
         (0..n)
             .map(|k| {
-                let v = inst.read(Reg::V(reg + k)).ok_or("an unread operand")?;
+                let v = inst.read(Reg::V(reg_plus(reg, k)?)).ok_or("an unread operand")?;
                 self.i32_of(v)
             })
             .collect()
@@ -6484,7 +6490,7 @@ impl<'a> Lower<'a> {
                 for k in 0..w {
                     let p = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
-                    self.write(inst, Reg::V(reg + n), x, guard);
+                    self.write(inst, Reg::V(reg_plus(reg, n)?), x, guard);
                     n += 1;
                 }
             }
@@ -7068,7 +7074,7 @@ impl<'a> Lower<'a> {
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
-                    let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
+                    let v = inst.read(Reg::S(reg_plus(code, h)?)).ok_or("an unread operand")?;
                     l.i32_of(v)
                 }
                 Some(op) if h == 0 => l.operand(inst, op),
@@ -9818,7 +9824,7 @@ impl<'a> Lower<'a> {
                 };
                 let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
-                self.write(inst, Reg::V(reg + 1), hi, guard);
+                self.write(inst, Reg::V(reg_plus(reg, 1)?), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
                     && let Some(w) = inst.write(Reg::S(code))
                 {
@@ -9849,7 +9855,7 @@ impl<'a> Lower<'a> {
                 };
                 let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
-                self.write(inst, Reg::V(reg + 1), hi, guard);
+                self.write(inst, Reg::V(reg_plus(reg, 1)?), hi, guard);
                 Ok(())
             }
             "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
@@ -10063,21 +10069,26 @@ impl<'a> Lower<'a> {
             }
             "v_ldexp_f32" => {
                 // S0 times two to the power of the integer S1. The power is made in
-                // two factors, each a float built from its exponent (clamped to what
+                // three factors, each a float built from its exponent (at most what
                 // a normal float has), so that one whose power alone is out of a
-                // float's range still comes out where the product is in it.
+                // float's range still comes out where the product is in it. S1 is
+                // clamped to what three factors reach: past it, every S0 gives zero
+                // or infinity already (two factors stopped at 2^-252, so 2^127 times
+                // 2^-300 came out 2^-125).
                 let a = f(self, 0)?;
                 let n = s(self, 1)?;
-                let one = self.s.m.i32(1);
-                let n1 = self.s.m.bin(c, Bin::AShr, n, one);
-                let n2 = self.s.m.bin(c, Bin::Sub, n, n1);
+                let clamp = |l: &mut Self, k: V, lo: i32, hi: i32| {
+                    let (lowest, highest) = (l.s.m.i32(lo as u32), l.s.m.i32(hi as u32));
+                    let below = l.s.m.cmp(c, pred::SLT, k, lowest);
+                    let k = l.s.m.select(c, below, lowest, k);
+                    let above = l.s.m.cmp(c, pred::SGT, k, highest);
+                    l.s.m.select(c, above, highest, k)
+                };
+                let mut rest = clamp(self, n, -3 * 126, 3 * 127);
                 let mut r = a;
-                for k in [n1, n2] {
-                    let (lowest, highest) = (self.s.m.i32(-126i32 as u32), self.s.m.i32(127));
-                    let below = self.s.m.cmp(c, pred::SLT, k, lowest);
-                    let k = self.s.m.select(c, below, lowest, k);
-                    let above = self.s.m.cmp(c, pred::SGT, k, highest);
-                    let k = self.s.m.select(c, above, highest, k);
+                for _ in 0..3 {
+                    let k = clamp(self, rest, -126, 127);
+                    rest = self.s.m.bin(c, Bin::Sub, rest, k);
                     let (bias, shift) = (self.s.m.i32(127), self.s.m.i32(23));
                     let e = self.s.m.bin(c, Bin::Add, k, bias);
                     let bits = self.s.m.bin(c, Bin::Shl, e, shift);
@@ -10466,18 +10477,7 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
                 int(self, r)
             }
-            "v_cvt_f16_f32" if v.opsel == 0 => {
-                // Rounded to nearest even (the MODE default) into the low half.
-                let a = f(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("a 16-bit result outside a VGPR");
-                };
-                let r = self.low_half(inst, reg, r);
-                int(self, r)
-            }
+            // v_cvt_f16_f32 and v_cvt_f32_f16 are `valu16`'s, taken before this match.
             "v_pack_b32_f16" => {
                 // Two f16 sources (op_sel: their high halves; abs and neg on
                 // the sign bit) into the low and high half.
@@ -10502,13 +10502,6 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
                 let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
                 int(self, r)
-            }
-            "v_cvt_f32_f16" if v.opsel == 0 => {
-                let a = s(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
-                float(self, r)
             }
             "v_cndmask_b32" => {
                 let mask = match v.src.get(2) {
@@ -10540,7 +10533,7 @@ impl<'a> Lower<'a> {
                         // wave64: the register after it holds lanes 32-63.
                         let high = match v.src.get(2) {
                             Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
-                                Some(inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?)
+                                Some(inst.read(Reg::S(reg_plus(code, 1)?)).ok_or(UNTRACKED)?)
                             }
                             _ => None,
                         };
@@ -10886,9 +10879,9 @@ impl<'a> Lower<'a> {
             Ok((lo, hi))
         };
         match op {
-            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg_plus(reg, 1)?)),
             Operand::Scalar { code, .. } if code != NULL => {
-                pair(self, Reg::S(code), Reg::S(code + 1))
+                pair(self, Reg::S(code), Reg::S(reg_plus(code, 1)?))
             }
             Operand::Const(k @ 128..=208) => {
                 let x = crate::resource::inline(k).ok_or("a special operand")?;
@@ -10924,9 +10917,9 @@ impl<'a> Lower<'a> {
             Ok(l.join64(lo, hi))
         };
         match op {
-            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg_plus(reg, 1)?)),
             Operand::Scalar { code, .. } if code != NULL => {
-                pair(self, Reg::S(code), Reg::S(code + 1))
+                pair(self, Reg::S(code), Reg::S(reg_plus(code, 1)?))
             }
             Operand::Const(k @ 128..=208) => {
                 let x = crate::resource::inline(k).ok_or("a special operand")?;
@@ -10962,9 +10955,9 @@ impl<'a> Lower<'a> {
             Ok((lo, hi))
         };
         let (lo, mut hi) = match op {
-            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1))?,
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg_plus(reg, 1)?))?,
             Operand::Scalar { code, .. } if code != NULL => {
-                pair(self, Reg::S(code), Reg::S(code + 1))?
+                pair(self, Reg::S(code), Reg::S(reg_plus(code, 1)?))?
             }
             Operand::Const(128) => (self.s.m.i32(0), self.s.m.i32(0)),
             Operand::Const(c @ 240..=248) => {
@@ -11437,7 +11430,8 @@ impl<'a> Lower<'a> {
             let t = self.binary(35, a, lo);
             let t = self.binary(36, t, hi);
             let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
+            // In integer arithmetic: hosts fold `fcmp uno` away under fast-math.
+            let nan = self.is_nan_f32(a);
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
             return self.write_half(inst, r, guard);
@@ -12963,7 +12957,7 @@ impl<'a> Lower<'a> {
                 if wide {
                     let (lo, hi) = self.split64(old);
                     self.write(inst, Reg::V(reg), lo, None);
-                    self.write(inst, Reg::V(reg + 1), hi, None);
+                    self.write(inst, Reg::V(reg_plus(reg, 1)?), hi, None);
                 } else {
                     self.write(inst, Reg::V(reg), old, None);
                 }
@@ -13043,7 +13037,7 @@ impl<'a> Lower<'a> {
                 given += 1;
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
-                let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
+                let v = inst.read(Reg::V(reg_plus(reg, r)?)).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
@@ -13125,7 +13119,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg_plus(reg, k as u8)?), x, guard);
             }
             return Ok(());
         }
@@ -13249,7 +13243,7 @@ impl<'a> Lower<'a> {
                         &[h, sh, cs[0], cs[1], cs[2], clamped],
                     );
                     let x = self.as_int(lod);
-                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    self.write(inst, Reg::V(reg_plus(reg, k as u8)?), x, guard);
                 }
                 return Ok(());
             }
@@ -13593,6 +13587,10 @@ impl<'a> Lower<'a> {
         } else {
             (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
         };
+        // Where the result is: a sample whose sampler control flow picks is
+        // split one block per sampler, and its channels are phis in the
+        // block that joins them (`call_sample`), which `c` ended before.
+        let c = self.cur;
         let mut xs = Vec::new();
         for ch in channels {
             let x = match gathered {
@@ -13624,7 +13622,7 @@ impl<'a> Lower<'a> {
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg_plus(reg, k as u8)?), x, guard);
         }
         Ok(())
     }
@@ -13730,7 +13728,7 @@ impl<'a> Lower<'a> {
             let four = self.s.m.i32(4 * k);
             let rel = self.s.m.bin(c, Bin::Add, byte, four);
             let x = dword(self, rel)?;
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg_plus(reg, k as u8)?), x, guard);
         }
         Ok(())
     }
@@ -13817,7 +13815,7 @@ impl<'a> Lower<'a> {
             return Err("a buffer address");
         };
         let vaddr = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a buffer address")?;
+            let v = inst.read(Reg::V(reg_plus(areg, k)?)).ok_or("a buffer address")?;
             l.i32_of(v)
         };
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
@@ -13909,7 +13907,7 @@ impl<'a> Lower<'a> {
                     Some(_) => self.raw_dwords(h, a, 1)[0],
                     None => self.cbuffer_dword(h, a),
                 };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg_plus(reg, k as u8)?), x, guard);
             }
             return Ok(());
         }
@@ -14186,7 +14184,7 @@ impl<'a> Lower<'a> {
                 xs = self.d16_channels(f, xs)?;
             }
             for (k, x) in xs.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg_plus(reg, k as u8)?), x, guard);
             }
             return Ok(());
         }
@@ -14282,14 +14280,14 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                self.write(inst, Reg::V(reg_plus(reg, k as u8)?), x.expect("a channel"), guard);
             }
             return Ok(());
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
             let x = self.as_int(x);
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg_plus(reg, k as u8)?), x, guard);
         }
         Ok(())
     }

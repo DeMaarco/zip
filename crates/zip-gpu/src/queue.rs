@@ -59,8 +59,37 @@ enum Held {
 }
 
 /// The queues that hold something (their addresses).
+/// A queue's last release takes it off under this lock ([`unref`]), and
+/// [`release_held`] takes its references to them under it.
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// One caller at a time runs what queues hold, so a queue's submissions
+/// keep their order.
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What queues the title let go of still held (by the queue's address):
+/// run as at a present, so their signals are not lost.
+#[cfg(windows)]
+struct Orphaned(Vec<(usize, Held)>);
+// SAFETY: what a queue holds is run by whichever thread looks at the queue
+// (its `held` is shared by every thread under its mutex); this is the same.
+#[cfg(windows)]
+unsafe impl Send for Orphaned {}
+#[cfg(windows)]
+static ORPHANED: std::sync::Mutex<Orphaned> = std::sync::Mutex::new(Orphaned(Vec::new()));
+
+#[cfg(windows)]
+impl Drop for Queue {
+    fn drop(&mut self) {
+        let held = std::mem::take(self.held.get_mut().unwrap_or_else(|e| e.into_inner()));
+        if !held.is_empty() {
+            let q = std::ptr::from_ref(self) as usize;
+            lock(&ORPHANED).0.extend(held.into_iter().map(|h| (q, h)));
+        }
+    }
+}
 
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -317,18 +346,24 @@ pub(crate) fn release_held(all: bool) {
         behind::wake();
         return;
     }
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if lock(&WAITING).is_empty() {
+    if lock(&WAITING).is_empty() && lock(&ORPHANED).0.is_empty() {
         return;
     }
     let _looking = crate::timeline::span("looking at what queues hold");
     let _one = lock(&RELEASING);
     loop {
-        let queues = lock(&WAITING).clone();
+        // A reference to each queue, taken under the lock its last release
+        // takes ([`unref`]): none is freed while it is looked at here.
+        let queues = {
+            let waiting = lock(&WAITING);
+            for &q in waiting.iter() {
+                object::add_ref(q as This);
+            }
+            waiting.clone()
+        };
         let mut moved = false;
         for q in queues {
-            // SAFETY: a live queue: one released is taken off the list.
+            // SAFETY: a live queue: this holds a reference to it.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
@@ -342,94 +377,113 @@ pub(crate) fn release_held(all: bool) {
                     Some(Held::Value(wait)) if !all && !value_met(wait) => break,
                     Some(_) => {}
                 }
-                match held.remove(0) {
-                    Held::Wait(..) => {}
-                    Held::Value(wait) => {
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && !value_met(&wait) {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "a wait for a memory value was not met at a present: the queue runs on"
-                                );
-                            }
-                        }
-                    }
-                    Held::Run(lists, order) => {
-                        #[cfg(feature = "diagnostics")]
-                        crate::capture::op(q, || {
-                            format!(
-                                "RUN held submission of {} lists (forced {all})",
-                                order.len()
-                            )
-                        });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            host.execute_late(lists, order);
-                        } else {
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
-                            }
-                        }
-                        if all {
-                            #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
-                            static ONCE: AtomicBool = AtomicBool::new(false);
-                            if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "a queue still held a submission at a present: its fence was not reached"
-                                );
-                            }
-                        }
-                    }
-                    // Behind what was sent to the card and not waited
-                    // for, if anything was.
-                    Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
-                        }
+                let item = held.remove(0);
+                // Diagnostics: the part behind this one stands at waits that
+                // are met already, so the two could have been one host
+                // submission (one wait for the card, each range shaders
+                // write compared once).
+                #[cfg(feature = "diagnostics")]
+                if matches!(item, Held::Run(..)) {
+                    let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                    if waits > 0
+                        && matches!(held.get(waits), Some(Held::Run(..)))
+                        && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                    {
+                        crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                     }
                 }
+                run_one(q, item, all);
                 moved = true;
             }
             if held.is_empty() {
                 lock(&WAITING).retain(|&w| w != q);
             }
+            // The guard goes before the reference: this may be the last.
+            drop(held);
+            unref(q as This);
+        }
+        // Queues let go of meanwhile (possibly by the references above).
+        let orphaned = std::mem::take(&mut lock(&ORPHANED).0);
+        if !orphaned.is_empty() {
+            moved = true;
+            for (q, item) in orphaned {
+                run_one(q, item, true);
+            }
         }
         if !moved {
             break;
+        }
+    }
+}
+
+/// Runs one thing a queue (at `q`) held, its turn come (`all`: forced).
+/// Called with [`RELEASING`] held.
+#[cfg(windows)]
+fn run_one(q: usize, item: Held, all: bool) {
+    match item {
+        Held::Wait(..) => {}
+        Held::Value(wait) => {
+            // Passed at a present without being met: what the queue stood
+            // at.
+            if all && !value_met(&wait) {
+                static SEEN: AtomicU64 = AtomicU64::new(0);
+                if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        queue = format_args!("{q:#x}"),
+                        ?wait,
+                        "a wait for a memory value was not met at a present: the queue runs on"
+                    );
+                }
+            }
+        }
+        Held::Run(lists, order) => {
+            #[cfg(feature = "diagnostics")]
+            crate::capture::op(q, || {
+                format!(
+                    "RUN held submission of {} lists (forced {all})",
+                    order.len()
+                )
+            });
+            if crate::host::late()
+                && let Some(host) = crate::host::host()
+            {
+                // Not waited for: the host keeps the lists until they are
+                // settled.
+                host.execute_late(lists, order);
+            } else {
+                let ran = {
+                    let runs: Vec<&crate::host::HostList> =
+                        order.iter().map(|&i| lists[i].host()).collect();
+                    match crate::host::host() {
+                        Some(host) => {
+                            host.execute(&runs);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                // They have run: their host lists are used again.
+                if ran {
+                    crate::list::recycle(lists, &order);
+                }
+            }
+            if all {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::Forced, 1);
+                static ONCE: AtomicBool = AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "a queue still held a submission at a present: its fence was not reached"
+                    );
+                }
+            }
+        }
+        // Behind what was sent to the card and not waited for, if anything
+        // was.
+        Held::Signal(fence, value) => {
+            if !crate::host::late_signal(fence, value) {
+                crate::fence::set(fence as This, value);
+            }
         }
     }
 }
@@ -557,10 +611,33 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
+    #[cfg(windows)]
+    let left = unref(this);
+    #[cfg(not(windows))]
     let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
+    if left == 0 && !lock(&ORPHANED).0.is_empty() {
+        // What it held runs now, as at a present: its signals would never
+        // be set otherwise.
+        let _one = lock(&RELEASING);
+        let orphaned = std::mem::take(&mut lock(&ORPHANED).0);
+        for (q, item) in orphaned {
+            run_one(q, item, true);
+        }
+    }
+    left
+}
+
+/// Drops a reference to a queue. The last one frees it and takes it off
+/// [`WAITING`] under that lock, so [`release_held`], which takes its own
+/// references under the lock, never looks at a freed queue. What the queue
+/// still held goes to [`ORPHANED`] (`Drop for Queue`).
+#[cfg(windows)]
+fn unref(this: This) -> u32 {
+    let mut waiting = lock(&WAITING);
+    let left = object::release_boxed::<Queue>(this);
     if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
+        waiting.retain(|&q| q != this as usize);
     }
     left
 }

@@ -124,6 +124,11 @@ extern "system" fn close_deferral(_: This, handle: *mut c_void) {
 fn last_error() -> HRESULT {
     // SAFETY: no preconditions.
     let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    // A failure that set no error must not read as one of `0x8007_0000`.
+    const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+    if code == 0 {
+        return E_FAIL;
+    }
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
@@ -190,8 +195,9 @@ mod tests {
                 assert!(!handle.is_null());
                 method::<Close>(&SHELL_OBJECT, 0x28)(&SHELL_OBJECT, handle);
             }
-            // Windows can reject display power requests on some hosts.
-            NOT_SUPPORTED => assert!(handle.is_null()),
+            // Windows can reject display power requests on some hosts, with
+            // whatever error it sets (`E_FAIL` if none).
+            hr if hr < 0 => assert!(handle.is_null()),
             hr => panic!("unexpected display deferral HRESULT {:#010x}", hr as u32),
         }
     }

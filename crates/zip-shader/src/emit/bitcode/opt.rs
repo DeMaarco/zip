@@ -111,6 +111,17 @@ struct Tree {
     preds: Vec<Vec<usize>>,
 }
 
+/// `fcmp one`, which is never written: the AMD D3D12 driver runs it as
+/// UNE (see `pred`), so `v_cmp_lg` lowers as `olt | ogt`.
+const FCMP_ONE: u8 = 6;
+
+/// Whether a comparison of `p` may be replaced by one of [`opposite`]`(p)`:
+/// not where that would write [`FCMP_ONE`] (the opposite of UEQ, from
+/// `v_cmp_nlg`), which on AMD would be true for a NaN.
+fn flippable(p: u8) -> bool {
+    opposite(p) != FCMP_ONE
+}
+
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
 fn opposite(p: u8) -> u8 {
@@ -528,6 +539,7 @@ impl Module {
     fn negate_bool_in_place(&mut self, i: u32, b: V, changed: &mut bool) {
         if let V::Inst(ci) = b
             && let Op::Cmp(p, u, v) = self.insts[ci as usize].op
+            && flippable(p)
         {
             self.insts[i as usize].op = Op::Cmp(opposite(p), u, v);
             *changed = true;
@@ -641,6 +653,7 @@ impl Module {
                     };
                     if let Some(V::Inst(ci)) = inner
                         && let Op::Cmp(p, u, v) = self.insts[ci as usize].op
+                        && flippable(p)
                     {
                         self.insts[i as usize].op = Op::Cmp(opposite(p), u, v);
                         *changed = true;
@@ -1799,6 +1812,17 @@ mod tests {
         assert_eq!(body(&m, b), 6);
         assert_eq!(stores(&m, b), [[xy, p]]);
         m.write();
+    }
+
+    /// A negated `fcmp ueq` (from `v_cmp_nlg`) is not turned into `fcmp
+    /// one`, which the AMD driver runs as UNE; the other comparisons flip.
+    #[test]
+    fn a_negated_ueq_is_not_flipped_to_one() {
+        assert!(!flippable(pred::UEQ));
+        assert_eq!(opposite(pred::UEQ), FCMP_ONE);
+        for p in [pred::OEQ, pred::OLT, pred::OGE, pred::UNE, pred::ULT, pred::UNO, pred::EQ, pred::SLT] {
+            assert!(flippable(p), "{p}");
+        }
     }
 
     /// entry: `c = x < y`, branch to `then` or `other`, which join.

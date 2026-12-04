@@ -1946,6 +1946,9 @@ impl Bits {
 
     /// Whether a bit of `[first, last)` is set.
     fn any(&self, first: usize, last: usize) -> bool {
+        // No bit lies past the last piece (as `set_in`): a length a title
+        // left saturated would otherwise walk ~2^32 pieces that are not there.
+        let last = last.min(Bits::PIECES * Bits::WORDS * 64);
         let mut block = first;
         while block < last {
             let word = block / 64;

@@ -800,10 +800,11 @@ pub(crate) fn save(now: bool) {
     // Through `used`: a process that asked for none yet (`zip shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used_lock().read().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
-    if bytes > 0 && library_written.is_ok() {
+    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(true) };
+    if bytes > 0
+        && let Ok(in_place) = library_written
+    {
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -822,7 +823,7 @@ pub(crate) fn save(now: bool) {
         .map(|(key, ms)| format!("{key} {ms}"))
         .collect();
     let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+        .and_then(|_| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
         Ok(()) => tracing::info!(
@@ -872,8 +873,15 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+/// Whether it went in place (`false`: left beside it).
+fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<bool> {
+    if std::fs::rename(tmp, dir.join(LIBRARY_FILE)).is_ok() {
+        // One an earlier save left beside it is older than this one: else
+        // the next start puts it in this one's place.
+        let _ = std::fs::remove_file(dir.join(NEXT_FILE));
+        return Ok(true);
+    }
+    std::fs::rename(tmp, dir.join(NEXT_FILE)).map(|()| false)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over

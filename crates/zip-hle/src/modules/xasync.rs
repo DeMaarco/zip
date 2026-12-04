@@ -69,6 +69,9 @@ impl Mode {
 struct Task {
     context: usize,
     callback: usize,
+    /// The id of the queue that delivered it: a composite queue shares its
+    /// ports, so terminating one must leave the other's tasks queued.
+    owner: u64,
 }
 
 impl Task {
@@ -76,6 +79,7 @@ impl Task {
         Task {
             context: context as usize,
             callback: callback as usize,
+            owner: 0,
         }
     }
 
@@ -193,6 +197,8 @@ impl Pool {
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
+    /// Unique, unlike the address, which a later queue may reuse.
+    id: u64,
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
@@ -203,7 +209,9 @@ pub struct Queue {
 
 impl Queue {
     fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Arc::new(Queue {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
@@ -245,7 +253,8 @@ impl Queue {
         S_OK
     }
 
-    fn deliver(self: &Arc<Self>, port: u32, task: Task) {
+    fn deliver(self: &Arc<Self>, port: u32, mut task: Task) {
+        task.owner = self.id;
         self.ports[port as usize].submit(task);
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
@@ -401,7 +410,15 @@ pub fn XTaskQueueTerminate(
     };
     queue.terminated.store(true, Ordering::Release);
     for port in &queue.ports {
-        let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
+        // Only this queue's: a composite queue may share the port.
+        let pending: VecDeque<Task> = {
+            let mut tasks = lock(&port.tasks);
+            let (mine, others) = std::mem::take(&mut *tasks)
+                .into_iter()
+                .partition(|t| t.owner == queue.id);
+            *tasks = others;
+            mine
+        };
         // Dispatches waiting on this queue end: nothing more will come.
         // (Those of other queues on the port see theirs is open and wait
         // on.) After the lock above, so none misses both flag and wake.
@@ -703,9 +720,18 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
     if block.is_null() {
         return E_INVALIDARG;
     }
-    if wait && let Some(call) = call(block) {
-        let done = lock(&call.done);
-        drop(call.finished.wait_while(done, |d| !*d));
+    if wait {
+        if let Some(call) = call(block) {
+            let done = lock(&call.done);
+            drop(call.finished.wait_while(done, |d| !*d));
+        } else {
+            // A completion that ends the call takes it off (and runs the
+            // provider's cleanup) before it publishes the status: a call
+            // gone and a status still pending is that moment, not a result.
+            while status(block) == E_PENDING {
+                std::thread::yield_now();
+            }
+        }
     }
     status(block)
 }
@@ -848,16 +874,28 @@ pub fn pending_with(
     type Data = Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; the context is the
-        // boxed state until cleanup frees it.
+        // call's reference to the shared state until cleanup drops it.
         let data = unsafe { &*data };
-        let state = data.context.cast::<Data>();
+        let state = data.context.cast::<Data>().cast_const();
         match op {
-            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.
-            OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),
+            // SAFETY: made by `Arc::into_raw` in `pending_with`; the call's
+            // reference, dropped once. The worker holds its own.
+            OP_CLEANUP => drop(unsafe { Arc::from_raw(state) }),
             OP_BEGIN => {
-                // SAFETY: as above; cleanup waits for completion.
-                let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, state) = (data.block as usize, state as usize);
+                // The call this begins: `XAsyncBegin` files it before it asks.
+                let Some(call) = call(data.block) else {
+                    return E_ABORT;
+                };
+                // The worker's own reference: a cancel completes the call
+                // and runs cleanup while the work (a dialog) still runs, so
+                // the call's reference may be gone before it returns.
+                // SAFETY: the call's reference is alive during begin.
+                let state = unsafe {
+                    Arc::increment_strong_count(state);
+                    Arc::from_raw(state)
+                };
+                let work = state.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                let block = data.block as usize;
                 std::thread::spawn(move || {
                     let result = work.map_or(Err(E_ABORT), |work| work());
                     let (hr, len) = match &result {
@@ -865,11 +903,11 @@ pub fn pending_with(
                         Err(hr) => (*hr, 0),
                     };
                     if let Ok(bytes) = result {
-                        // SAFETY: the call is pending, so its state lives.
-                        let state = unsafe { &*(state as *const Data) };
                         state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
                     }
-                    XAsyncComplete(block as *mut AsyncBlock, hr, len);
+                    // By the call, not the block: once a cancel ended it,
+                    // the title may have begun another call on the block.
+                    complete_call(&call, block as *mut AsyncBlock, hr, len);
                 });
             }
             // SAFETY: as above; the runtime checked the buffer's size.
@@ -883,12 +921,12 @@ pub fn pending_with(
         }
         S_OK
     }
-    let state: Box<Data> = Box::new(Mutex::new((Some(Box::new(work)), Vec::new())));
-    let context = Box::into_raw(state);
-    let hr = XAsyncBegin(block, context.cast(), identity, std::ptr::null(), Some(provider));
+    let state: Arc<Data> = Arc::new(Mutex::new((Some(Box::new(work)), Vec::new())));
+    let context = Arc::into_raw(state);
+    let hr = XAsyncBegin(block, context.cast_mut().cast(), identity, std::ptr::null(), Some(provider));
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.
-        drop(unsafe { Box::from_raw(context) });
+        drop(unsafe { Arc::from_raw(context) });
     }
     hr
 }

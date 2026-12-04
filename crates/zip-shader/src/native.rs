@@ -183,11 +183,14 @@ pub enum HwStage {
 
 impl HwStage {
     /// The SGPR holding user-data dword `index`: merged stages (and mesh
-    /// shaders, which run as one) have 8 system SGPRs first.
-    pub fn user_sgpr(self, index: u8) -> u8 {
+    /// shaders, which run as one) have 8 system SGPRs first. None past the
+    /// last SGPR: `index` is the title's stage data, not to wrap to s0.
+    pub fn user_sgpr(self, index: u8) -> Option<u8> {
         match self {
-            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Ms => index + 8,
-            HwStage::Vs | HwStage::Ps | HwStage::Cs => index,
+            HwStage::Ls | HwStage::Hs | HwStage::Es | HwStage::Gs | HwStage::Ms => {
+                index.checked_add(8)
+            }
+            HwStage::Vs | HwStage::Ps | HwStage::Cs => Some(index),
         }
     }
 }

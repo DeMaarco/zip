@@ -523,19 +523,28 @@ pub(crate) fn compute_vram_policy(
     }
 }
 
+/// [`vram_policy`] once made from the adapter's memory.
+static VRAM_POLICY: OnceLock<VramPolicy> = OnceLock::new();
+
 /// Active dynamic VRAM policy for this session, resolved once from DXGI
 /// (`DedicatedVideoMemory` + `DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), host RAM,
 /// and console profile (`--console series-s` / `series-x`).
 pub(crate) fn vram_policy() -> VramPolicy {
-    static POLICY: OnceLock<VramPolicy> = OnceLock::new();
-    *POLICY.get_or_init(|| {
+    if let Some(policy) = VRAM_POLICY.get() {
+        return *policy;
+    }
+    // Asked before the host device is there: the cautious policy for this
+    // call only, not kept for the session (it took every card for 8 GB).
+    let Some(adapter) = crate::dxgi::host_adapter_vram() else {
+        let mode_override = parse_vram_mode(std::env::var("ZIP_VRAM_MODE").ok().as_deref());
+        let series_s = crate::console::current().is_series_s();
+        return compute_vram_policy(mode_override, 0, 0, 0, series_s, host_ram_bytes().unwrap_or(0));
+    };
+    *VRAM_POLICY.get_or_init(|| {
         let mode_raw = std::env::var("ZIP_VRAM_MODE").ok();
         let mode_override = parse_vram_mode(mode_raw.as_deref());
-        let adapter = crate::dxgi::host_adapter_vram();
-        let (dedicated_bytes, local_budget_bytes, shared_budget_bytes, is_uma) = match adapter {
-            Some(v) => (v.dedicated_bytes, v.local_budget_bytes, v.shared_budget_bytes, v.is_uma),
-            None => (0, 0, 0, false),
-        };
+        let (dedicated_bytes, local_budget_bytes, shared_budget_bytes, is_uma) =
+            (adapter.dedicated_bytes, adapter.local_budget_bytes, adapter.shared_budget_bytes, adapter.is_uma);
         let total_ram_bytes = host_ram_bytes().unwrap_or(0);
         let series_s = crate::console::current().is_series_s();
         let mut policy = compute_vram_policy(
@@ -581,10 +590,34 @@ pub(crate) fn vram_policy() -> VramPolicy {
 /// `"auto"` uses [`vram_policy`].
 fn base_texture_keep_percent() -> u64 {
     static PCT: OnceLock<u64> = OnceLock::new();
-    *PCT.get_or_init(|| {
-        env_override_u64("ZIP_TEXTURE_KEEP_PERCENT")
-            .map_or_else(|| vram_policy().texture_keep_percent, |p| p.clamp(40, 95))
-    })
+    if let Some(pct) = PCT.get() {
+        return *pct;
+    }
+    if let Some(p) = env_override_u64("ZIP_TEXTURE_KEEP_PERCENT") {
+        return *PCT.get_or_init(|| p.clamp(40, 95));
+    }
+    // Kept only once the policy is the session's ([`vram_policy_known`]).
+    match VRAM_POLICY.get() {
+        Some(policy) => *PCT.get_or_init(|| policy.texture_keep_percent),
+        None => vram_policy().texture_keep_percent,
+    }
+}
+
+/// Whether [`vram_policy`] is the session's, made from the adapter's memory:
+/// a value derived from it before then is not to be kept.
+pub(crate) fn vram_policy_known() -> bool {
+    VRAM_POLICY.get().is_some()
+}
+
+/// A value made from [`vram_policy`] (or an override of it), kept in `cell`
+/// once the policy is the session's ([`vram_policy_known`]) and made afresh
+/// until then: kept from the cautious policy of a first call, it held every
+/// card to 8 GB settings for the whole session.
+pub(crate) fn kept_once_known<T: Copy>(cell: &OnceLock<T>, make: impl FnOnce() -> T) -> T {
+    if let Some(kept) = cell.get() {
+        return *kept;
+    }
+    if vram_policy_known() { *cell.get_or_init(make) } else { make() }
 }
 
 /// Pure texture-eviction helper matching `host::vram_keep`, with dynamic

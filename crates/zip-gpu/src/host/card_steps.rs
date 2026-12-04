@@ -676,7 +676,13 @@ impl MappedCache {
             }
             let idx = self.regions.partition_point(|&(lo, _)| lo <= at);
             if idx > 0 && self.regions[idx - 1].1 > at {
-                self.regions.remove(idx - 1);
+                // An allocation may be several regions (runs of equal
+                // attributes): those that follow on without a gap go too.
+                let mut end = idx;
+                while end < self.regions.len() && self.regions[end].0 == self.regions[end - 1].1 {
+                    end += 1;
+                }
+                self.regions.drain(idx - 1..end);
             }
             self.pages.clear();
             return;
@@ -729,14 +735,48 @@ static PERSISTENT_MAPPED: Mutex<MappedCache> = Mutex::new(MappedCache {
 /// Evicts `[at, at + len)` (or the allocation containing `at` when `len == 0`)
 /// from the cross-submission `VirtualQuery` readable-span cache.
 pub(crate) fn invalidate_mapped_range(at: usize, len: usize) {
-    if !MAPPED_HAS_DATA.load(Ordering::Acquire) {
+    if !MAPPED_HAS_DATA.load(Ordering::SeqCst) {
         return;
     }
+    // The whole allocation, also past a gap in what was cached: it is
+    // freed after we are told, so it can still be walked.
+    let whole = if len == 0 && at != 0 { allocation_end(at) } else { None };
     let mut cache = PERSISTENT_MAPPED.lock().unwrap_or_else(|e| e.into_inner());
     cache.invalidate_range(at, len);
+    if let Some(end) = whole {
+        cache.invalidate_range(at, end - at);
+    }
     if cache.regions.is_empty() && cache.pages.is_empty() {
         MAPPED_HAS_DATA.store(false, Ordering::Release);
     }
+}
+
+/// The end of the allocation `at` lies in, walked with `VirtualQuery`.
+fn allocation_end(at: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut cur = at;
+    let mut base = None;
+    loop {
+        // SAFETY: plain data the call fills in.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        let ok = unsafe {
+            VirtualQuery(
+                cur as *const core::ffi::c_void,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } != 0;
+        if !ok || mbi.State == MEM_FREE || mbi.RegionSize == 0 {
+            break;
+        }
+        let b = mbi.AllocationBase as usize;
+        if *base.get_or_insert(b) != b {
+            break;
+        }
+        cur = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    }
+    (cur > at).then_some(cur)
 }
 
 /// Whether every page of `[from, to)` can be read.
@@ -764,6 +804,9 @@ fn mapped(from: usize, to: usize, cache: &mut MappedCache) -> bool {
             cur = hi;
             continue;
         }
+        // Before the look, not after: a free told while we look must take
+        // the lock (held by our caller) and so come after what we cache.
+        MAPPED_HAS_DATA.store(true, Ordering::SeqCst);
         crate::phase2_prof::inc(crate::phase2_prof::c::CS_MAPPED_MISSES);
         crate::phase2_prof::inc(crate::phase2_prof::c::CS_VQ_CALLS);
         crate::phase2_prof::inc(crate::phase2_prof::c::OS_VIRTUAL_QUERY);

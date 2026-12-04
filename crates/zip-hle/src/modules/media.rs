@@ -3,6 +3,7 @@
 //! URLs over the network, past `modules::net`. Titles get a proxy that
 //! opens local files only, with paths on our virtual drives rewritten to
 //! their host folders, and forwards everything else to the host's resolver.
+//! `mfreadwrite.dll`'s URL entry points get the same rule.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -476,11 +477,84 @@ pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESUL
     S_OK
 }
 
+/// The host's `mfreadwrite.dll` function `name`, looked up once into `slot`.
+fn readwrite(slot: &'static OnceLock<Option<usize>>, name: &str) -> Option<usize> {
+    *slot.get_or_init(|| crate::host::function("mfreadwrite.dll", name))
+}
+
+/// The host's reader opens the URL with its own resolver, not our proxy:
+/// the same URL rule applies here.
+pub extern "system" fn MFCreateSourceReaderFromURL(
+    url: *const u16,
+    attributes: Unknown,
+    out: *mut Unknown,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let url = match checked(url) {
+        Ok(url) => url,
+        Err(error) => {
+            // SAFETY: checked non-null; the title's out parameter.
+            unsafe { out.write(std::ptr::null_mut()) };
+            return error;
+        }
+    };
+    static CREATE: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(create) = readwrite(&CREATE, "MFCreateSourceReaderFromURL") else {
+        return UNSUPPORTED_SCHEME;
+    };
+    // SAFETY: the host's `MFCreateSourceReaderFromURL(LPCWSTR,
+    // IMFAttributes*, IMFSourceReader**)`.
+    let create: extern "system" fn(*const u16, Unknown, *mut Unknown) -> HRESULT =
+        unsafe { std::mem::transmute(create) };
+    create(url.as_ptr(), attributes, out)
+}
+
+/// As the reader: the output URL may only name a local file, on our drives
+/// rewritten. Null is allowed (the writer then uses `stream` alone).
+pub extern "system" fn MFCreateSinkWriterFromURL(
+    url: *const u16,
+    stream: Unknown,
+    attributes: Unknown,
+    out: *mut Unknown,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let url = if url.is_null() {
+        None
+    } else {
+        match checked(url) {
+            Ok(url) => Some(url),
+            Err(error) => {
+                // SAFETY: checked non-null; the title's out parameter.
+                unsafe { out.write(std::ptr::null_mut()) };
+                return error;
+            }
+        }
+    };
+    static CREATE: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(create) = readwrite(&CREATE, "MFCreateSinkWriterFromURL") else {
+        return UNSUPPORTED_SCHEME;
+    };
+    // SAFETY: the host's `MFCreateSinkWriterFromURL(LPCWSTR, IMFByteStream*,
+    // IMFAttributes*, IMFSinkWriter**)`.
+    let create: extern "system" fn(*const u16, Unknown, Unknown, *mut Unknown) -> HRESULT =
+        unsafe { std::mem::transmute(create) };
+    let url = url.as_ref().map_or(std::ptr::null(), |u| u.as_ptr());
+    create(url, stream, attributes, out)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "media",
-        dlls: &["mfplat.dll"],
-        exports: vec![hle_export!(MFCreateSourceResolver)],
+        dlls: &["mfplat.dll", "mfreadwrite.dll"],
+        exports: vec![
+            hle_export!(MFCreateSourceResolver),
+            hle_export!(MFCreateSourceReaderFromURL),
+            hle_export!(MFCreateSinkWriterFromURL),
+        ],
     }
 }
 

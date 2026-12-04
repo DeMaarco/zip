@@ -111,6 +111,9 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// A copy by address ([`by_address`]): the bytes of its shader side in
+    /// the card's own memory (0: in the PC's), counted down when it goes.
+    by_address: Option<u64>,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -248,7 +251,7 @@ fn resolve_card_limits(
 /// on `>= 20 GiB` budgets), and explicit env vars always override.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    *LIMITS.get_or_init(|| {
+    crate::residency::kept_once_known(&LIMITS, || {
         let policy = crate::residency::vram_policy();
         let min_mb_override = crate::residency::env_override_u64("ZIP_CARD_BUFFERS_MIN_MB");
         let max_mb_override = crate::residency::env_override_u64("ZIP_CARD_BUFFERS_MB");
@@ -313,6 +316,10 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
 static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The same, with what [`by_address`] is asking for meanwhile: held to its
+/// most.
+static BY_ADDRESS_USED: AtomicU64 = AtomicU64::new(0);
 
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
@@ -613,7 +620,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// alone; what moves is what shaders read.
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
+    crate::residency::kept_once_known(&MOST, || {
         crate::residency::env_override_u64("ZIP_CARD_WINDOWS_MB")
             .unwrap_or_else(|| crate::residency::vram_policy().card_windows_mb)
             << 20
@@ -622,7 +629,7 @@ fn window_card_most() -> u64 {
 
 fn window_card_percent() -> u64 {
     static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PCT.get_or_init(|| {
+    crate::residency::kept_once_known(&PCT, || {
         crate::residency::env_override_u64("ZIP_CARD_WINDOWS_PERCENT")
             .map_or_else(|| crate::residency::vram_policy().card_windows_percent, |p| p.clamp(50, 97))
     })
@@ -661,7 +668,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 /// [`window_room_for`], which this comes before.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
+    crate::residency::kept_once_known(&MOST, || {
         crate::residency::env_override_u64("ZIP_WINDOWS_BAR_MB")
             .unwrap_or_else(|| crate::residency::vram_policy().windows_bar_mb)
             << 20
@@ -672,7 +679,7 @@ fn window_mapped_most() -> u64 {
 /// its CPU-mapped memory ([`window_mapped_for`]).
 fn windows_bar_percent() -> u64 {
     static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *P.get_or_init(|| {
+    crate::residency::kept_once_known(&P, || {
         crate::residency::env_override_u64("ZIP_WINDOWS_BAR_PERCENT")
             .map_or_else(|| crate::residency::vram_policy().windows_bar_percent, |p| p.clamp(50, 97))
     })
@@ -3199,8 +3206,14 @@ impl Drop for Shadow {
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
+        let by_address = self.by_address;
         if let Some(card) = &mut self.card {
-            if window {
+            if let Some(bytes) = by_address {
+                // Counted only for a side in the card's own memory.
+                WINDOW_CARD_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                BY_ADDRESS_CARD_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                BY_ADDRESS_USED.fetch_sub(bytes, Ordering::Relaxed);
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3609,7 +3622,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// and High RAM bands; Calm is unchanged.
 fn window_budget() -> Option<u64> {
     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MB.get_or_init(|| {
+    crate::residency::kept_once_known(&MB, || {
         let mb = crate::residency::env_override_u64("ZIP_WINDOW_BUDGET_MB")
             .unwrap_or_else(|| crate::residency::vram_policy().window_budget_mb);
         (mb > 0).then(|| mb.saturating_mul(1 << 20))
@@ -4008,6 +4021,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             mapped: false,
+            by_address: None,
             place: None,
             self_weak: std::sync::OnceLock::new(),
         }
@@ -4384,7 +4398,8 @@ impl Shadow {
                 return to;
             }
             let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
+            // (Saturating: the piece `from` is in may begin before it.)
+            at.saturating_sub((start + at) % PIECE).max(from)
         };
         let scan = &scan;
         std::thread::scope(|s| {
@@ -6782,7 +6797,10 @@ fn host_copy_of(start: u64, len: u64) -> Option<Shadow> {
     // `ZIP_SEND_OWN` allows plain host-heap CPU backing: avoids
     // allocating a duplicate WDDM `NON_LOCAL` shared buffer and eliminates
     // 64 KiB padding on thousands of small card buffers.
-    let (buffer, data, card) = if card_cpu_heap_ok()
+    // Asked once: a refusal counts in `CARD_REFUSED`, and the room kept for
+    // buffers ([`card_room_kept`]) shrinks by what is refused.
+    let asked = card_cpu_heap_ok();
+    let (buffer, data, card) = if asked
         && let Some(on_card) = card_for(size)
     {
         crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
@@ -6807,8 +6825,9 @@ fn host_copy_of(start: u64, len: u64) -> Option<Shadow> {
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", start));
         // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        match card_for(size) {
+        // memory, and the one just made is the CPU's side. (Not when the
+        // card just refused it above.)
+        match if asked { None } else { card_for(size) } {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", start));
                 tracing::info!(
@@ -7046,7 +7065,6 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `ZIP_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("ZIP_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         let mb = mb.unwrap_or_else(|| {
@@ -7061,59 +7079,60 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (buffer, data, cpu) = if card_cpu_heap_ok() {
-        let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+    let (buffer, data, cpu, carded) = if card_cpu_heap_ok() {
+        let on_card = if room && BY_ADDRESS_USED.fetch_add(len, Ordering::Relaxed) + len <= most {
             host.uav_buffer(len).or_else(|| {
-                USED.fetch_sub(len, Ordering::Relaxed);
+                BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
                 None
             })
         } else {
             if room {
-                USED.fetch_sub(len, Ordering::Relaxed);
+                BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
             }
             None
         };
+        let carded = on_card.is_some();
         let buffer = match on_card {
-            Some(buffer) => {
-                BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-                buffer
-            }
+            Some(buffer) => buffer,
             None => host.shared_buffer(len)?.0,
         };
         let alloc_len = (len as usize).max(64).next_multiple_of(64);
         let mut heap = vec![0u8; alloc_len].into_boxed_slice();
         let data = heap.as_mut_ptr();
-        (buffer, data, CardCpu::Cpu(heap))
+        (buffer, data, CardCpu::Cpu(heap), carded)
     } else {
         let (staging, data) = host.shared_buffer(len)?;
-        let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+        let on_card = if room && BY_ADDRESS_USED.fetch_add(len, Ordering::Relaxed) + len <= most {
             host.uav_buffer(len).or_else(|| {
-                USED.fetch_sub(len, Ordering::Relaxed);
+                BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
                 None
             })
         } else {
             if room {
-                USED.fetch_sub(len, Ordering::Relaxed);
+                BY_ADDRESS_USED.fetch_sub(len, Ordering::Relaxed);
             }
             None
         };
+        let carded = on_card.is_some();
         let buffer = match on_card {
-            Some(buffer) => {
-                BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-                buffer
-            }
+            Some(buffer) => buffer,
             None => host.shared_buffer(len)?.0,
         };
         crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
-        (buffer, data, CardCpu::Gpu(staging))
+        (buffer, data, CardCpu::Gpu(staging), carded)
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // Card bytes only for a side in the card's own memory
+    // (`BY_ADDRESS_USED` holds them already); counted down when the copy
+    // goes (`Drop for Shadow`).
+    let card_bytes = if carded { len } else { 0 };
+    BY_ADDRESS_CARD_BYTES.fetch_add(card_bytes, Ordering::Relaxed);
+    WINDOW_CARD_BYTES.fetch_add(card_bytes, Ordering::Relaxed);
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.by_address = Some(card_bytes);
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         cpu,

@@ -252,7 +252,11 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         row: i.row,
                         channel,
                     };
-                    loaded.push((Reg::V(i.vgpr + channel), input));
+                    // The stage data's VGPR byte is the title's: past v255 it is malformed.
+                    let reg = i.vgpr.checked_add(channel).ok_or(ShaderError::Malformed(
+                        "a vertex input past the last VGPR",
+                    ))?;
+                    loaded.push((Reg::V(reg), input));
                 }
             }
             (loaded, &[][..], &outputs[..])

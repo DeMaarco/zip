@@ -83,6 +83,21 @@ impl Player {
         Some((from, (*dst, *dst_at, 0, *len)))
     }
 
+    /// Whether a piece of what the CPU wrote to buffer `id` is merged in:
+    /// only where merging is on, the card writes it and it has a base (none
+    /// without a master, as with `--no-restore`); otherwise it is copied.
+    pub(super) fn merges_into(&self, id: u32) -> bool {
+        self.merging
+            && self.card_writes.contains(&id)
+            && self.merger.as_ref().is_some_and(|m| m.bases.contains_key(&id))
+    }
+
+    /// The merges recorded so far: a build's lists use those from the count
+    /// before it to the count after it.
+    pub(super) fn merge_calls_now(&self) -> usize {
+        self.merger.as_ref().map_or(0, |m| m.calls.borrow().len())
+    }
+
     /// Whether `src` is the CPU's side of card buffer `dst`.
     fn pairs(&self, src: u32, dst: u32) -> bool {
         let (Some(a), Some(b)) = (self.objects.get(&src), self.objects.get(&dst)) else {
@@ -146,9 +161,8 @@ impl Player {
     /// Switches merging on or off; makes what it needs at first.
     pub(super) fn set_merging(&mut self, on: bool) -> Result<()> {
         self.merging = on;
-        if let Some(m) = &self.merger {
-            m.calls.borrow_mut().clear();
-        }
+        // (The merges recorded are kept: each build's lists count into their
+        // own calls, `Sends::merge_calls`, also when two builds take turns.)
         if !on || self.merger.is_some() {
             return Ok(());
         }
@@ -240,12 +254,19 @@ impl Player {
         Ok(())
     }
 
-    /// What the merges of the last run (of `loops`, which add up) found.
-    pub(super) fn merge_notes(&mut self, loops: u32) -> Result<Vec<String>> {
+    /// What the merges `mine` of one build (`Sends::merge_calls`) found in its
+    /// `loops` runs, which add up. Another build's runs, or the run of
+    /// `clamp_results`, count into calls of their own.
+    pub(super) fn merge_notes(&mut self, loops: u32, mine: std::ops::Range<usize>) -> Result<Vec<String>> {
         let Some(m) = &self.merger else {
             return Ok(Vec::new());
         };
-        let (counts, calls) = (m.counts.clone(), m.calls.borrow().clone());
+        let counts = m.counts.clone();
+        let calls: Vec<(usize, (u32, u64, u64))> = {
+            let all = m.calls.borrow();
+            let mine = mine.start.min(all.len())..mine.end.min(all.len());
+            mine.clone().zip(all[mine].iter().copied()).collect()
+        };
         let (back, data) = gpu::buffer(
             &self.device,
             D3D12_HEAP_TYPE_READBACK,
@@ -259,10 +280,9 @@ impl Player {
         // SAFETY: the mapping; the copy into it has run.
         let all = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), CALLS as usize * 3) };
         let each = |k: usize| {
-            all.iter()
-                .skip(k)
-                .step_by(3)
-                .map(|&n| u64::from(n))
+            calls
+                .iter()
+                .map(|&(i, _)| u64::from(all[i * 3 + k]))
                 .sum::<u64>()
                 / u64::from(loops.max(1))
         };
@@ -273,13 +293,13 @@ impl Player {
             each(1),
             each(2)
         )];
-        let mut worst: Vec<(u32, usize)> = (0..calls.len())
-            .map(|i| (all[i * 3 + 2], i))
+        let mut worst: Vec<(u32, (u32, u64, u64))> = calls
+            .iter()
+            .map(|&(i, call)| (all[i * 3 + 2], call))
             .filter(|w| w.0 > 0)
             .collect();
         worst.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (n, i) in worst.into_iter().take(8) {
-            let (id, at, len) = calls[i];
+        for (n, (id, at, len)) in worst.into_iter().take(8) {
             out.push(format!(
                 "    values from before the card wrote: {} words, {} +{at:#x} {len:#x} bytes",
                 n / loops.max(1),

@@ -47,7 +47,8 @@ impl Default for HostPolicy {
             // The title's crash handler writes minidumps with it (loaded by name).
             "dbghelp.dll",
             // Same APIs as the console's (XAudio2 ordinal 1 is XAudio2Create
-            // on both); Media Foundation reads local media files.
+            // on both); Media Foundation reads local media files (what opens
+            // a URL is overridden in `modules::media`).
             "xaudio2_9.dll",
             "mfplat.dll",
             "mfreadwrite.dll",

@@ -1008,6 +1008,7 @@ impl Drop for Heap {
         drop(heaps);
         if let Some(key) = host_key {
             crate::memory::release_heap(key);
+            host::forget_heap(key);
         }
         crate::port_descriptors::let_go(self.start);
     }

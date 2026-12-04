@@ -125,6 +125,16 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
+    for part in components(tail) {
+        out.push(backslash);
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// The parts of `tail` with `.` dropped and `..` applied, stopping at the
+/// root.
+fn components(tail: &[u16]) -> Vec<&[u16]> {
     let dot = u16::from(b'.');
     let mut parts: Vec<&[u16]> = Vec::new();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
@@ -135,9 +145,25 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
             _ => parts.push(part),
         }
     }
+    parts
+}
+
+/// `root` and a `tail` with `..` in it, resolved here: the host would let
+/// `X:\..` climb out of the root. A trailing separator is kept.
+fn clamped(root: &[u16], tail: &[u16]) -> Vec<u16> {
+    let backslash = u16::from(b'\\');
+    let ends = |v: &[u16]| v.last().is_some_and(|c| SEPARATORS.contains(c));
+    let mut out = root.to_vec();
+    let parts = components(tail);
+    let trailing = parts.is_empty() || ends(tail);
     for part in parts {
-        out.push(backslash);
+        if !ends(&out[..]) {
+            out.push(backslash);
+        }
         out.extend_from_slice(part);
+    }
+    if trailing && !ends(&out[..]) {
+        out.push(backslash);
     }
     out
 }
@@ -162,6 +188,15 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
+        out.push(0);
+        return Some(out);
+    }
+    let dot = u16::from(b'.');
+    let climbs = tail
+        .split(|c| SEPARATORS.contains(c))
+        .any(|part| *part == [dot, dot]);
+    if prefix.is_empty() && climbs {
+        let mut out = clamped(root, tail);
         out.push(0);
         return Some(out);
     }
@@ -925,6 +960,11 @@ mod tests {
             Some(format!(r"{}\appdata0.rpf", package.path().display()))
         );
         assert_ne!(mount(dir.path()), Some('G'), "free letters skip fixed ones");
+        // Short ones too stop `..` at the root.
+        assert_eq!(
+            tr(r"G:\a\..\..\..\x.rpf".into()),
+            Some(format!(r"{}\x.rpf", package.path().display()))
+        );
 
         // Long ones take the `\\?\` form, cleaned up as the host would.
         let long = "d".repeat(250);

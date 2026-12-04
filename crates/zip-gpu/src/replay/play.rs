@@ -2286,6 +2286,7 @@ impl Player {
     /// Makes the lists of all submissions, and before each one's the copies
     /// of what the CPU wrote.
     fn build(&self, submits: &[Vec<Vec<Cmd>>], o: &Options) -> Result<Sends> {
+        let merges_from = self.merge_calls_now();
         // Room for the timestamps of every command that has one.
         let count: usize = submits
             .iter()
@@ -2336,7 +2337,7 @@ impl Player {
                             let Some(ob) = self.objects.get(&d.res) else {
                                 continue;
                             };
-                            if self.merging && self.card_writes.contains(&d.res) {
+                            if self.merges_into(d.res) {
                                 merges.push((d.res, d.at, *at, d.len));
                                 continue;
                             }
@@ -2420,6 +2421,7 @@ impl Player {
             _back: back,
             data: data as usize,
             count: next,
+            merge_calls: merges_from..self.merge_calls_now(),
         })
     }
 
@@ -3249,7 +3251,7 @@ impl Player {
             self.detail(&built, stamps, o, &mut report);
         }
         if self.merging {
-            let notes = self.merge_notes(o.loops)?;
+            let notes = self.merge_notes(o.loops, built.merge_calls.clone())?;
             report.notes.extend(notes);
         }
         self.picture(o, &mut report)?;
@@ -3458,6 +3460,8 @@ struct Sends {
     _back: ID3D12Resource,
     data: usize,
     count: u32,
+    /// The merges its lists record (`Merger::calls`): what its runs count.
+    merge_calls: std::ops::Range<usize>,
 }
 
 fn rows_equal(p: &wire::Present, a: &[u8], b: &[u8]) -> bool {

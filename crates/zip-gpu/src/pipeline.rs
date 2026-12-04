@@ -403,6 +403,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         return false;
     };
     c.part(FourCC::DXIL)
+        .or(c.part(FourCC::ACCC))
         .and_then(|part| zip_shader::native_programs(part.data).ok())
         .is_some_and(|programs| programs.iter().any(zip_shader::spill::is_spilled))
 }

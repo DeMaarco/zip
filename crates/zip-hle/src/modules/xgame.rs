@@ -124,30 +124,47 @@ fn relaunch_args(
 
 /// Splits the title's command-line tail into arguments, keeping double-quoted
 /// strings together (including empty ones). Windows command lines quote only
-/// with `"`: an apostrophe is ordinary text, as in `O'Brien`.
+/// with `"`: an apostrophe is ordinary text, as in `O'Brien`. Backslashes
+/// follow `CommandLineToArgvW`: before a quote, 2n give n and the quote
+/// toggles, 2n+1 give n and a literal quote; elsewhere they are literal.
 fn split_args(args: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
     let mut started = false;
+    let mut backslashes = 0;
     for c in args.chars() {
         match c {
-            '"' => {
-                quoted = !quoted;
+            '\\' => {
+                backslashes += 1;
                 started = true;
             }
-            c if !quoted && c.is_whitespace() => {
-                if started {
-                    out.push(std::mem::take(&mut current));
-                    started = false;
+            '"' => {
+                current.extend(std::iter::repeat_n('\\', backslashes / 2));
+                if backslashes % 2 == 1 {
+                    current.push('"');
+                } else {
+                    quoted = !quoted;
                 }
+                backslashes = 0;
+                started = true;
             }
             c => {
-                current.push(c);
-                started = true;
+                current.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                if !quoted && c.is_whitespace() {
+                    if started {
+                        out.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                } else {
+                    current.push(c);
+                    started = true;
+                }
             }
         }
     }
+    current.extend(std::iter::repeat_n('\\', backslashes));
     if started {
         out.push(current);
     }
@@ -281,6 +298,18 @@ mod tests {
         .map(Into::into)
         .into();
         assert_eq!(again, expected, "the requested exe and quoted args survive");
+    }
+
+    #[test]
+    fn backslashes_follow_the_windows_rules() {
+        let split = |s: &str| split_args(s);
+        // An even run before a quote halves and the quote closes.
+        assert_eq!(split(r#""C:\dir\\" -x"#), [r"C:\dir\", "-x"]);
+        // An odd run: the quote is text, and the argument goes on.
+        assert_eq!(split(r#""C:\dir\" -x"#), [r#"C:\dir" -x"#]);
+        assert_eq!(split(r#"a\\\"b"#), [r#"a\"b"#]);
+        // Not before a quote: literal, at the end too.
+        assert_eq!(split(r"a\\b c\"), [r"a\\b", r"c\"]);
     }
 
     #[test]

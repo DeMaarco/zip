@@ -193,7 +193,7 @@ const fn glyph(c: u8) -> [u8; 7] {
 }
 
 /// Corner where the HUD box is copied (`ZIP_PANEL_POS=top-right|top-left|bottom-right|bottom-left`).
-/// Defaults to `top-right` so the overlay never obscures top-left quest objectives.
+/// Defaults to `top-left`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Corner {
     TopRight,
@@ -1484,8 +1484,6 @@ struct Buffers {
     turn: usize,
     /// It is not in the card's buffer yet.
     fresh: bool,
-    /// `card` has already been copied into once and now sits in `COPY_SOURCE`.
-    uploaded: bool,
 }
 
 // SAFETY: free-threaded resources, and memory only written under the presenter's lock.
@@ -1530,7 +1528,6 @@ impl Buffers {
             card: card?,
             turn: 0,
             fresh: false,
-            uploaded: false,
         })
     }
 
@@ -1561,20 +1558,14 @@ impl Buffers {
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
             if std::mem::take(&mut self.fresh) {
-                if self.uploaded {
-                    list.ResourceBarrier(&[transition(
-                        &self.card,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
+                // (A buffer is back in COMMON after each execute: promoted
+                // to COPY_DEST by the copy, with no barrier before it.)
                 list.CopyResource(&self.card, &self.uploads[self.turn].0);
                 list.ResourceBarrier(&[transition(
                     &self.card,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                self.uploaded = true;
             }
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&self.card),
@@ -1632,7 +1623,9 @@ pub(super) struct Panel {
     snap: Option<Snapshot>,
     changed: bool,
     buffers: Option<Buffers>,
-    failed: bool,
+    /// The format and scale the buffers could not be made for: another
+    /// tries again.
+    failed: Option<(DXGI_FORMAT, u32)>,
     /// Live shader-compilation banner state (shown automatically whenever `pipeline::making() > 0`).
     compile_making: u64,
     compile_peak: u64,
@@ -1642,7 +1635,7 @@ pub(super) struct Panel {
     /// The banner says "compiling" (else "loading"): `pipeline::compiling`.
     compile_live: bool,
     banner: Option<Buffers>,
-    banner_failed: bool,
+    banner_failed: Option<(DXGI_FORMAT, u32)>,
 }
 
 impl Panel {
@@ -1666,7 +1659,7 @@ impl Panel {
             snap: None,
             changed: false,
             buffers: None,
-            failed: false,
+            failed: None,
             compile_making: 0,
             compile_peak: 0,
             compile_since: now,
@@ -1674,7 +1667,7 @@ impl Panel {
             compile_changed: false,
             compile_live: false,
             banner: None,
-            banner_failed: false,
+            banner_failed: None,
         }
     }
 
@@ -1875,8 +1868,9 @@ impl Panel {
     ) {
         self.last_size = (width, height);
         let view = view().load(Ordering::Relaxed);
-        let draw_hud = view != HIDDEN && !self.failed && self.snap.is_some();
-        let draw_banner = self.compile_making > 0 && !self.banner_failed;
+        let scale = scale(height);
+        let draw_hud = view != HIDDEN && self.failed != Some((format, scale)) && self.snap.is_some();
+        let draw_banner = self.compile_making > 0 && self.banner_failed != Some((format, scale));
         if !draw_hud && !draw_banner {
             return;
         }
@@ -1884,15 +1878,16 @@ impl Panel {
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
         let mut hud_box = None;
 
         if draw_hud && let Some(snap) = self.snap.as_ref() {
             if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-                // (What the card may still read stays: a picture's size changes once or twice in a run.)
-                std::mem::forget(self.buffers.take());
+                // (What the card may still read goes once it has run.)
+                if let Some(old) = self.buffers.take() {
+                    super::retire(old);
+                }
                 self.buffers = Buffers::new(host, format, scale, BASE_W, DETAIL_H);
-                self.failed = self.buffers.is_none();
+                self.failed = self.buffers.is_none().then_some((format, scale));
                 self.changed = true;
             }
             if let Some(buffers) = &mut self.buffers {
@@ -1910,9 +1905,11 @@ impl Panel {
 
         if draw_banner {
             if self.banner.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-                std::mem::forget(self.banner.take());
+                if let Some(old) = self.banner.take() {
+                    super::retire(old);
+                }
                 self.banner = Buffers::new(host, format, scale, BANNER_W, BANNER_H);
-                self.banner_failed = self.banner.is_none();
+                self.banner_failed = self.banner.is_none().then_some((format, scale));
                 self.compile_changed = true;
             }
             if let Some(banner) = &mut self.banner {

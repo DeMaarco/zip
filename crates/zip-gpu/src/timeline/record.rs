@@ -1,9 +1,10 @@
 //! What is recorded, and when. Every event goes into one buffer made ahead:
-//! a write takes a place in it (one atomic addition) and nothing else, so it
+//! a write takes a place in it (one atomic addition, and a claim of the
+//! place: [`claim`]) and nothing else, so it
 //! can be done anywhere, the handler of write faults included.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// What an event is.
@@ -55,7 +56,8 @@ pub(super) struct Event {
 
 struct Slot {
     event: std::cell::UnsafeCell<std::mem::MaybeUninit<Event>>,
-    written: AtomicBool,
+    /// Who has the place ([`claim`]).
+    state: AtomicU64,
 }
 
 /// Events kept, and stacks.
@@ -66,9 +68,59 @@ pub(super) const DEPTH: usize = 14;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+/// The recording in the high half, the next place in the low half: one
+/// addition gives a writer both. [`end`] moves to the next recording.
+static NEXT: AtomicU64 = AtomicU64::new(0);
 static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
-static NEXT_STACK: AtomicUsize = AtomicUsize::new(0);
+/// Who has each place among the stacks ([`claim`]).
+static STACK_STATE: AtomicPtr<AtomicU64> = AtomicPtr::new(std::ptr::null_mut());
+/// As [`NEXT`], among the stacks.
+static NEXT_STACK: AtomicU64 = AtomicU64::new(0);
+
+/// A ticket of [`NEXT`] or [`NEXT_STACK`]: the recording and the place.
+fn ticket(next: &AtomicU64) -> (u64, usize) {
+    let t = next.fetch_add(1, Ordering::Relaxed);
+    (t >> 32, (t & 0xffff_ffff) as usize)
+}
+
+/// A place's state: 0 free; else the recording it was taken for (plus
+/// one), doubled, plus one once written. A writer descheduled past the end
+/// of its recording may come back while the next one hands out the same
+/// place: a place is written only by the writer that took it from free (or
+/// from what an earlier recording left written), so never by two at once,
+/// and what it holds is read only for the recording it was written for.
+fn claim(state: &AtomicU64, recording: u64) -> bool {
+    let mine = (recording + 1) << 1;
+    let mut s = state.load(Ordering::Acquire);
+    loop {
+        let stale = s & 1 == 1 && s >> 1 < recording + 1;
+        if s != 0 && !stale {
+            return false;
+        }
+        match state.compare_exchange_weak(s, mine, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(now) => s = now,
+        }
+    }
+}
+
+/// The place claimed for `recording` holds what was written.
+fn written(state: &AtomicU64, recording: u64) {
+    state.store(((recording + 1) << 1) | 1, Ordering::Release);
+}
+
+/// Whether the place holds what was written for `recording`; if so, it is
+/// the caller's until [`free`] (no writer claims it meanwhile).
+fn harvest(state: &AtomicU64, recording: u64) -> bool {
+    let done = ((recording + 1) << 1) | 1;
+    state
+        .compare_exchange(done, done & !1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn free(state: &AtomicU64) {
+    state.store(0, Ordering::Release);
+}
 
 /// [`ticks`] per second.
 pub(super) fn frequency() -> u64 {
@@ -121,34 +173,55 @@ fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: 
     if slots.is_null() {
         return;
     }
-    let at = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (recording, at) = ticket(&NEXT);
     if at >= EVENTS {
         return;
     }
     // SAFETY: a plain query.
     let cpu = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() } as u16;
     let event = Event { t0, t1, a, b, name, thread, stack, cpu, kind };
-    // SAFETY: within the buffer, and this place was given to this call alone.
+    // SAFETY: within the buffer; the place is written only by the writer
+    // that claimed it.
     unsafe {
         let slot = &*slots.add(at);
+        if !claim(&slot.state, recording) {
+            return;
+        }
         (*slot.event.get()).write(event);
-        slot.written.store(true, Ordering::Release);
+        written(&slot.state, recording);
     }
+}
+
+/// Writes `frames` into a place among the stacks: its place, plus one.
+fn keep_at(frames: [usize; DEPTH]) -> u32 {
+    let (stacks, states) = (STACK.load(Ordering::Acquire), STACK_STATE.load(Ordering::Acquire));
+    if stacks.is_null() || states.is_null() {
+        return 0;
+    }
+    let (recording, at) = ticket(&NEXT_STACK);
+    if at >= STACKS {
+        return 0;
+    }
+    // SAFETY: within the buffers; the place is written only by the writer
+    // that claimed it.
+    unsafe {
+        let state = &*states.add(at);
+        if !claim(state, recording) {
+            return 0;
+        }
+        stacks.add(at).write(frames);
+        written(state, recording);
+    }
+    at as u32 + 1
 }
 
 /// The caller's stack: its place, plus one.
 fn stack() -> u32 {
-    let stacks = STACK.load(Ordering::Acquire);
-    if stacks.is_null() {
-        return 0;
-    }
-    let at = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
-    if at >= STACKS {
+    if STACK.load(Ordering::Acquire).is_null() {
         return 0;
     }
     let mut frames = [0usize; DEPTH];
-    // SAFETY: room for `DEPTH` return addresses; the place was given to this
-    // call alone.
+    // SAFETY: room for `DEPTH` return addresses.
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
             1,
@@ -156,9 +229,8 @@ fn stack() -> u32 {
             frames.as_mut_ptr().cast(),
             std::ptr::null_mut(),
         );
-        stacks.add(at).write(frames);
     }
-    at as u32 + 1
+    keep_at(frames)
 }
 
 /// Shorter spans of ours are not kept (microseconds).
@@ -426,14 +498,7 @@ fn sample() {
 
 /// `frames` among the stacks: its place, plus one.
 fn keep(frames: [usize; DEPTH]) -> u32 {
-    let stacks = STACK.load(Ordering::Acquire);
-    let at = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
-    if stacks.is_null() || at >= STACKS {
-        return 0;
-    }
-    // SAFETY: the place was given to this call alone.
-    unsafe { stacks.add(at).write(frames) };
-    at as u32 + 1
+    keep_at(frames)
 }
 
 /// What was asked for.
@@ -588,6 +653,7 @@ pub(super) fn make_room() {
         unsafe { std::alloc::alloc_zeroed(layout) }.cast()
     }
     STACK.store(zeroed(STACKS), Ordering::Release);
+    STACK_STATE.store(zeroed(STACKS), Ordering::Release);
     SLOTS.store(zeroed(EVENTS), Ordering::Release);
 }
 
@@ -609,25 +675,46 @@ pub(super) fn end() -> Data {
     ON.store(false, Ordering::SeqCst);
     // Those about to write do.
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let taken = NEXT.load(Ordering::SeqCst);
+    // The next recording begins at place 0; a writer still holding a ticket
+    // of this one writes nothing that is read for another ([`claim`]).
+    let next = |t: u64| Some(((t >> 32) + 1) << 32);
+    let t = NEXT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, next).unwrap_or(0);
+    let (recording, taken) = (t >> 32, (t & 0xffff_ffff) as usize);
+    let s = NEXT_STACK.fetch_update(Ordering::SeqCst, Ordering::SeqCst, next).unwrap_or(0);
+    let (stacked, count) = (s >> 32, ((s & 0xffff_ffff) as usize).min(STACKS));
     TITLES.iter().for_each(|t| t.store(0, Ordering::SeqCst));
     let slots = SLOTS.load(Ordering::Acquire);
     let mut events = Vec::with_capacity(taken.min(EVENTS));
     for at in 0..taken.min(EVENTS) {
-        // SAFETY: within the buffer; a written place is never written again.
+        // SAFETY: within the buffer; a place harvested is no writer's until
+        // freed.
         unsafe {
             let slot = &*slots.add(at);
-            if slot.written.load(Ordering::Acquire) {
+            if harvest(&slot.state, recording) {
                 events.push((*slot.event.get()).assume_init());
-                slot.written.store(false, Ordering::Release);
+                free(&slot.state);
             }
         }
     }
-    NEXT.store(0, Ordering::SeqCst);
-    let count = NEXT_STACK.swap(0, Ordering::SeqCst).min(STACKS);
-    // SAFETY: that many were given out; each was written before the event
-    // that names it.
-    let stacks = unsafe { std::slice::from_raw_parts(STACK.load(Ordering::Acquire), count) }.to_vec();
+    // Events name stacks by place: one not written for this recording is
+    // left empty.
+    let (stack, states) = (STACK.load(Ordering::Acquire), STACK_STATE.load(Ordering::Acquire));
+    let stacks = (0..count)
+        .map(|at| {
+            // SAFETY: within the buffers; a place harvested is no writer's
+            // until freed.
+            unsafe {
+                let state = &*states.add(at);
+                if harvest(state, stacked) {
+                    let frames = stack.add(at).read();
+                    free(state);
+                    frames
+                } else {
+                    [0; DEPTH]
+                }
+            }
+        })
+        .collect();
     Data {
         events,
         stacks,

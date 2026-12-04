@@ -87,7 +87,10 @@ impl Pending {
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             waited_out: AtomicBool::new(false),
-            compute: graphics.is_none() && !shaders.is_empty(),
+            // By its shader, as the host builds it (`HostPipeline::new`): a
+            // stream (`create_stream`) always brings a graphics state, also
+            // when its one shader is a compute one.
+            compute: matches!(&shaders[..], [cs] if cs.stage == "compute"),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
