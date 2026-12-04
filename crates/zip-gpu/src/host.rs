@@ -3695,6 +3695,38 @@ fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
+/// Whether a submission with a buffer copy of the title's waits for the
+/// flights in the air before it is prepared (`ZIP_COPIES_SETTLE=0`: not, as
+/// before).
+///
+/// A buffer copy is a command in the title's list: the card would do it
+/// when it comes to it, behind the draws of the lists sent before. We put
+/// its bytes into title memory when the submission is prepared, and the
+/// refreshes of that submission take them from there into the host copies.
+/// A host copy with two sides gives each submission the bytes it was
+/// prepared with (`send`); one with a single side (the windows of title
+/// memory outside buffers, in the PC's memory or the card's own) is the
+/// very memory the flights' draws read, so those draws find the copied
+/// bytes where they should find what was there before: vertices and
+/// indices of another place when the title moves its data, as it does
+/// while it streams the world in.
+///
+/// Runs on an RTX 3070 (2026-12-04, Series S, the world): stretched and
+/// misplaced geometry with flights in the air, none with every submission
+/// waited for (`ZIP_RELAY=0`), none with one list in the air at most
+/// (`ZIP_LATE_WAIT_LISTS=1`), none with two sides for every copy
+/// (`ZIP_WINDOWS_OWN=1`, `ZIP_CARD_ALL=1`), and the same again with the
+/// copies done on the CPU and the card's steps off but flights in the air.
+fn copies_settle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIP_COPIES_SETTLE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a list of `runs` holds a buffer copy of the title's.
+fn has_title_copy(runs: &[&HostList]) -> bool {
+    runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(_))))
+}
+
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
 /// before they are settled, if so. Preparing reads title memory on the
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
@@ -6667,6 +6699,11 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
+        // The title's own buffer copies go into title memory now, ahead of
+        // the flights that still read it ([`copies_settle`]).
+        if late && copies_settle() && has_title_copy(runs) && flying() {
+            self.settle(&mut submitted, WHY_RUN);
+        }
         let own = if late {
             let _p2_own_cs = crate::phase2_prof::span(crate::phase2_prof::t::SUB_OWN_CARD_STEPS);
             self.card_steps(runs)
@@ -12282,7 +12319,7 @@ impl Host {
         // SAFETY: a plain DXGI descriptor query.
         let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
         let name = String::from_utf16_lossy(&desc.Description);
-        let name = name.trim_end_matches(' ').trim();
+        let name = name.trim_end_matches('\0').trim();
         (!name.is_empty()).then(|| name.to_owned())
     }
 
