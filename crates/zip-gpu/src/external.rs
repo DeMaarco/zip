@@ -39,6 +39,20 @@ impl Recording<'_> {
         Some(())
     }
 
+    /// For a library that reads a depth texture as the `R32_FLOAT` its
+    /// description names: of a host texture of two planes (32-bit depth and
+    /// stencil, `R32G8X24`), a one-plane `R32_FLOAT` copy of its depth, in
+    /// `state` as the texture is (a D3D12 state). `None` for any other
+    /// texture, which the library reads as it is, or if the copy cannot be
+    /// made. The copy is one per size, made again every call.
+    ///
+    /// FSR 4.1.2 given the two-plane texture itself streaked the picture
+    /// where things come into view (FSR 3.1 reads it right; run on the
+    /// 7700 XT).
+    pub fn depth_alone(&self, texture: &ID3D12Resource, state: u32) -> Option<ID3D12Resource> {
+        depth_alone(self.0, texture, state)
+    }
+
     /// Access flushes any pending host barriers before the provider runs.
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
@@ -56,6 +70,138 @@ impl Recording<'_> {
         };
         crate::framegen::record(self.0, crate::framegen::Inputs { depth, motion, frame, pose: None });
     }
+}
+
+/// [`Recording::depth_alone`]'s copy of one size: the `R32_FLOAT` texture,
+/// the buffer its depth goes through, the depth plane's footprint in it, and
+/// the texture's state since its last use.
+struct DepthAlone {
+    size: (u64, u32),
+    texture: ID3D12Resource,
+    through: ID3D12Resource,
+    footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+}
+
+// SAFETY: D3D12 resources are free-threaded; used under the mutex alone.
+unsafe impl Send for DepthAlone {}
+
+static DEPTH_ALONE: std::sync::Mutex<Option<DepthAlone>> = std::sync::Mutex::new(None);
+
+fn depth_alone(list: &crate::host::HostList, depth: &ID3D12Resource, state: u32) -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    // SAFETY: a live texture.
+    let desc = unsafe { depth.GetDesc() };
+    let two_planes = matches!(
+        desc.Format,
+        DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+    );
+    if !two_planes || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !depth_alone_on() {
+        return None;
+    }
+    // The copy is a plain texture: a state only a depth target, render
+    // target or unordered-access texture may be in (depth write, say) is
+    // not one it can be left in, and the library gets the texture itself.
+    if crate::host::legal_for(0, state) != state {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let size = (desc.Width, desc.Height);
+    let mut cache = DEPTH_ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|c| c.size != size) {
+        // The depth plane of the first mip and slice: subresource 0.
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut bytes = 0u64;
+        // SAFETY: a plain query writing one footprint.
+        unsafe { host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes)) };
+        let through = host.uav_buffer(bytes)?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let one = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: desc.Width,
+            Height: desc.Height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture.
+        unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &one, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+        }
+        .ok()?;
+        let texture = texture?;
+        crate::host::name(&texture, || "FidelityFX: depth alone".into());
+        crate::host::name(&through, || "FidelityFX: depth alone, on its way".into());
+        tracing::info!(
+            width = desc.Width,
+            height = desc.Height,
+            format = desc.Format.0,
+            "FidelityFX: the depth has a stencil plane beside it; the upscaler is given a copy of the depth alone (ZIP_FSR_DEPTH_ALONE=0: not)"
+        );
+        // (The last one's list may still run: it holds what it used.)
+        *cache = Some(DepthAlone { size, texture, through, footprint, state: D3D12_RESOURCE_STATE_COMMON });
+    }
+    let c = cache.as_mut()?;
+    let wanted = D3D12_RESOURCE_STATES(state as i32);
+    let (source, dest, common) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    let barrier = crate::host::transition;
+    let location = |resource: &ID3D12Resource, placed: Option<&D3D12_PLACED_SUBRESOURCE_FOOTPRINT>| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Type: if placed.is_some() { D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT } else { D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX },
+        Anonymous: match placed {
+            Some(p) => D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *p },
+            None => D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        },
+    };
+    // The depth plane into the buffer as the host lays it out for copies,
+    // and from there into the one-plane texture; the depth texture goes
+    // back to the state it was in.
+    // The depth plane's footprint names its typeless format; the one-plane
+    // texture is read from the same bytes as the float it is.
+    let mut as_float = c.footprint;
+    as_float.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+    let mut before = vec![barrier(&c.through, common, dest)];
+    if wanted != source {
+        before.push(barrier(depth, wanted, source));
+    }
+    if c.state != dest {
+        before.push(barrier(&c.texture, c.state, dest));
+    }
+    let mut after = vec![barrier(&c.through, source, common)];
+    if wanted != source {
+        after.push(barrier(depth, source, wanted));
+    }
+    if wanted != dest {
+        after.push(barrier(&c.texture, dest, wanted));
+    }
+    // SAFETY: an open list and live resources; the buffer was made as big as
+    // the footprint, and rests in the common state between copies. (The
+    // list's held barriers go first: every use goes through `Rec`.)
+    unsafe {
+        list.list.barriers(&before);
+        list.list.CopyTextureRegion(&location(&c.through, Some(&c.footprint)), 0, 0, 0, &location(depth, None), None);
+        list.list.barriers(&[barrier(&c.through, dest, source)]);
+        list.list.CopyTextureRegion(&location(&c.texture, None), 0, 0, 0, &location(&c.through, Some(&as_float)), None);
+        list.list.barriers(&after);
+    }
+    c.state = wanted;
+    list.keep(&c.texture);
+    list.keep(&c.through);
+    Some(c.texture.clone())
+}
+
+/// Whether [`Recording::depth_alone`] makes its copies
+/// (`ZIP_FSR_DEPTH_ALONE=0`: no, the library gets the texture itself).
+fn depth_alone_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIP_FSR_DEPTH_ALONE").is_none_or(|v| v != "0"))
 }
 
 /// What frame generation needs of an upscaled frame besides its depth and

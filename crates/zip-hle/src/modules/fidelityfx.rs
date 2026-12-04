@@ -723,7 +723,7 @@ fn record_dispatch(
             list.texture(r.resource.cast::<Object>(), w)
                 .filter(|&(_, state)| state == w)
         });
-        let Some((texture, _)) = texture else {
+        let Some((texture, state)) = texture else {
             once!(
                 warn,
                 index,
@@ -731,6 +731,14 @@ fn record_dispatch(
                 "FidelityFX: a resource has no host texture in its state; the upscaling did not run"
             );
             return PARAMETER;
+        };
+        // FSR 4 reads the depth as the `R32_FLOAT` the title describes, and
+        // a host copy with a stencil plane beside it read so streaks the
+        // picture; FSR 3.1 reads that one right and keeps it.
+        let texture = if index == 1 && is_fsr_4_1_2(&host.provider_name) {
+            list.depth_alone(&texture, state).unwrap_or(texture)
+        } else {
+            texture
         };
         let desc = unsafe { texture.GetDesc() };
         backing_extents[index] = Some((desc.Width, desc.Height));

@@ -10914,12 +10914,12 @@ fn latency_line(frame_avg_ms: f64) {
     let calls = PRESENT_CALLS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
     let present = calls[1] as f64 / 1000.0 / calls[0].max(1) as f64;
     let shown = DISPLAY_SUMS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
-    let display = if shown[0] > 0 { format!("{:.2}", shown[1] as f64 / 1000.0 / shown[0] as f64) } else { "-".to_owned() };
-    let display_max = if shown[0] > 0 { format!("{:.2}", shown[2] as f64 / 1000.0) } else { "-".to_owned() };
+    let display_avg = if shown[0] > 0 { format!("{:.2}", shown[1] as f64 / 1000.0 / shown[0] as f64) } else { "-".to_owned() };
+    let display_top = if shown[0] > 0 { format!("{:.2}", shown[2] as f64 / 1000.0) } else { "-".to_owned() };
     tracing::info!(
         "frame latency: frame={frame:.2} cpu={cpu:.2} copies={copies:.2} textures={textures:.2} copyback={back:.2} \
          gpu_busy={gpu_busy:.2} gpu_idle={idle:.2} gpu_idle_behind_cpu={behind:.2} cpu_wait_gpu={stood:.2} \
-         submit_wait={submit_wait:.2} present={present:.2} present_max={:.2} display={display} display_max={display_max} \
+         submit_wait={submit_wait:.2} present={present:.2} present_max={:.2} display={display_avg} display_max={display_top} \
          shaders_making={} (ms per frame)",
         calls[2] as f64 / 1000.0,
         crate::pipeline::making(),
