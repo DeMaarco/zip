@@ -2792,10 +2792,7 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same | Kin::Moved | Kin::Sized => kin(&old, &view).kept(keep_shown()),
-                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
-            });
+            let kept = old.is_some_and(|old| keeps_shown(kin(&old, &view)));
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -4157,13 +4154,11 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) {
+                    // (Without room only with [`keep_shown_full`]: a texture
+                    // "of the same kind" is most often another one.)
                     let eligible = kin.kept(keep_shown());
-                    // Never drop an already-resident Same/Moved/Sized texture to NULL
-                    // (pitch-black) on a transient `!room_lately()` dip — keeping the
-                    // existing GPU texture costs zero extra VRAM.
-                    let room_ok = matches!(kin, Kin::Moved | Kin::Sized) || crate::resource::room_lately();
-                    let kept = room_ok && eligible;
-                    if !room_ok && eligible {
+                    let kept = eligible && keeps_shown(kin);
+                    if eligible && !kept {
                         TEX_HEALTH[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     rewritten(kin, kept);
@@ -4193,13 +4188,7 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| {
-                    let k = kin(&old, &view);
-                    match k {
-                        Kin::Same | Kin::Moved | Kin::Sized => k.kept(keep_shown()),
-                        _ => crate::resource::room_lately() && k.kept(keep_shown()),
-                    }
-                });
+                let kept = old.is_some_and(|old| keeps_shown(kin(&old, &view)));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -5546,6 +5535,48 @@ fn keep_shown() -> u8 {
     *KEEP.get_or_init(|| std::env::var("ZIP_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
+/// Whether a slot written with a view of another texture of the same kind
+/// in another place or size ([`Kin::Moved`], [`Kin::Sized`]) goes on showing
+/// the one it shows while the card has no room (`ZIP_KEEP_SHOWN_FULL=1`;
+/// off: only with room, and the stand-in without).
+///
+/// It was kept, room or not, so that such a slot would not be black for the
+/// seconds a new texture waits on a full card. But "of the same kind" is a
+/// texture of the same description, most often another one the title
+/// streamed in, and on a full card the new one waits for as long as the
+/// card stays full: the slot shows the wrong texture all that time (runs on
+/// an RX 7700 XT and an RTX 3070, 2026-12-04: nothing wrong while the card
+/// had room, wrong surfaces from the moment it passed its budget; 123,541
+/// slots kept so in two and a half minutes, with 10,000 textures due and
+/// the oldest waiting 2,700 frames). ReVIctory found the same (roads with
+/// other roads' surfaces) and keeps them only with room
+/// (`VICTORY_KEEP_SHOWN_FULL`, GPL-3.0-or-later).
+fn keep_shown_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("ZIP_KEEP_SHOWN_FULL"))
+}
+
+/// [`keeps_shown`] for what [`keep_shown`] and [`keep_shown_full`] say and
+/// whether the card has room.
+fn keeps_shown_with(kin: Kin, keep: u8, room: bool, full: bool) -> bool {
+    match kin {
+        Kin::Same => true,
+        kin if !kin.kept(keep) => false,
+        Kin::Moved | Kin::Sized => room || full,
+        _ => room,
+    }
+}
+
+/// Whether a slot that shows a texture and is written with a view of
+/// another of kin `kin` goes on showing it until the new one is shown.
+fn keeps_shown(kin: Kin) -> bool {
+    let keep = keep_shown();
+    if kin == Kin::Same || !kin.kept(keep) {
+        return kin == Kin::Same;
+    }
+    keeps_shown_with(kin, keep, crate::resource::room_lately(), keep_shown_full())
+}
+
 /// Slots that showed a texture and were written with a view of another,
 /// since the start, by [`Kin`] (moved, sized, other, none), and those of
 /// them that kept what they showed.
@@ -5989,6 +6020,27 @@ fn bump(counter: &std::sync::atomic::AtomicU64, which: usize) {
 mod tests {
 
     use super::*;
+
+    /// A slot goes on showing a texture of the same kind elsewhere or in
+    /// another size only while the card has room, unless
+    /// `ZIP_KEEP_SHOWN_FULL=1`; the same texture always, another of the same
+    /// dimension with `ZIP_KEEP_SHOWN=2` and room, and nothing with
+    /// `ZIP_KEEP_SHOWN=0`.
+    #[test]
+    fn a_slot_keeps_a_texture_of_the_same_kind_only_while_the_card_has_room() {
+        for kin in [Kin::Moved, Kin::Sized] {
+            assert!(keeps_shown_with(kin, 1, true, false), "{kin:?} with room");
+            assert!(!keeps_shown_with(kin, 1, false, false), "{kin:?} on a full card");
+            assert!(keeps_shown_with(kin, 1, false, true), "{kin:?} on a full card, asked for");
+            assert!(!keeps_shown_with(kin, 0, true, true), "{kin:?} never kept");
+        }
+        for (room, full) in [(true, false), (false, false), (false, true)] {
+            assert!(keeps_shown_with(Kin::Same, 0, room, full));
+            assert!(!keeps_shown_with(Kin::None, 2, room, full));
+            assert!(!keeps_shown_with(Kin::Other, 1, room, full));
+            assert_eq!(keeps_shown_with(Kin::Other, 2, room, full), room);
+        }
+    }
 
     /// Raw views (constant buffers are made raw too) start on 16 bytes of
     /// their host copy, other views on their element: the host refuses a
